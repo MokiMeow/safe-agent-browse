@@ -4,7 +4,7 @@ A free, local connection that gives any AI agent safe access to the web. One bin
 server: the agent asks for a page or a browser action, and tidegate takes the safest route that
 works, checks the result in code, and keeps secrets away from the model.
 
-Status: early. Phases 1 to 4 of the plan below are in place and tested on Windows.
+Status: early. Phases 1 to 5 of the plan below are in place and tested on Windows.
 
 ## What it does
 
@@ -65,6 +65,20 @@ How secrets are kept from the model:
   secrets out of the model's context and away from pages, not away from other software on your
   account. Many sites refuse throwaway domains; use an IMAP mailbox for those.
 
+## Personal Agent Protocol
+
+When a company publishes `/.well-known/poppy.json`, the `company` tool talks to its own agent as
+your agent, the route the company built for agents. It needs a client identity once:
+
+```sh
+tidegate pap init --client-id https://your-domain/tidegate/agent.json --name "My agent"
+```
+
+Host the two files it writes (`agent.json`, `jwks.json`, public keys only) at exactly those URLs over
+HTTPS. The signing key stays in the vault. Sign-in happens in your own browser on the company's
+own page; the agent never sees codes or tokens. `tidegate pap info <site>` works without setup.
+The client is tested against the protocol's own reference test company (`tests/pap_oracle.rs`).
+
 ## Engines
 
 tidegate drives programs you install separately, and works with whichever are present:
@@ -83,7 +97,8 @@ tidegate drives programs you install separately, and works with whichever are pr
    permissions, masked password and payment fields, and ask-first for risky actions. (done)
 4. Identity: an encrypted vault keyed by the OS; throwaway and agent inboxes; one-time codes,
    logins and authenticator codes filled without the model seeing them. (done)
-5. Personal Agent Protocol client: sessions, browser join, sign-in, hand-off to the person.
+5. Personal Agent Protocol client: sessions, conversations, Direct Sign-In, browser join. (done;
+   live use needs a hosted client_id, see below)
 6. Stealth for anonymous browsing: automation-signal fixes and a browser-like TLS fetch.
 7. One-command setup for Claude Code, Codex, Cursor and Gemini CLI on Windows, macOS and Linux.
 
