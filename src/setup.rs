@@ -45,6 +45,16 @@ impl Browser {
         }
     }
 
+    /// Brave 158 looks hosts up under Chrome's key and older Brave under its
+    /// own, so Brave gets both.
+    #[cfg(windows)]
+    fn registry_keys(self) -> Vec<&'static str> {
+        match self {
+            Self::Brave => vec![self.registry_key(), r"HKCU\Software\Google\Chrome\NativeMessagingHosts"],
+            other => vec![other.registry_key()],
+        }
+    }
+
     #[cfg(windows)]
     fn registry_key(self) -> &'static str {
         match self {
@@ -95,7 +105,10 @@ fn host_manifest(exe: &Path) -> String {
 /// Write the extension and register the host for one browser. Returns the
 /// lines to show the person.
 pub fn install(browser: Browser) -> Result<Vec<String>, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("could not find this program's path: {e}"))?;
+    // The browser starts the host by path: point it at the installed copy
+    // when there is one, so moving or rebuilding a dev binary breaks nothing.
+    let installed = crate::install::installed_exe();
+    let exe = if installed.is_file() { installed } else { std::env::current_exe().map_err(|e| format!("could not find this program's path: {e}"))? };
     let dir = extension_dir();
     ensure_private_dir(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     for (name, body) in FILES {
@@ -105,8 +118,8 @@ pub fn install(browser: Browser) -> Result<Vec<String>, String> {
     std::fs::write(&manifest_path, host_manifest(&exe)).map_err(|e| format!("could not write the host manifest: {e}"))?;
 
     #[cfg(windows)]
-    {
-        let key = format!(r"{}\{HOST_NAME}", browser.registry_key());
+    for base in browser.registry_keys() {
+        let key = format!(r"{base}\{HOST_NAME}");
         let status = std::process::Command::new("reg")
             .args(["add", &key, "/ve", "/t", "REG_SZ", "/d"])
             .arg(&manifest_path)
@@ -140,8 +153,8 @@ pub fn install(browser: Browser) -> Result<Vec<String>, String> {
 /// Remove the registration (the extension itself is removed in the browser).
 pub fn uninstall(browser: Browser) -> Result<(), String> {
     #[cfg(windows)]
-    {
-        let key = format!(r"{}\{HOST_NAME}", browser.registry_key());
+    for base in browser.registry_keys() {
+        let key = format!(r"{base}\{HOST_NAME}");
         let _ = std::process::Command::new("reg").args(["delete", &key, "/f"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
     }
     #[cfg(not(windows))]

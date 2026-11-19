@@ -14,6 +14,7 @@ pub mod engines;
 pub mod fetch;
 pub mod guard;
 pub mod identity;
+pub mod install;
 pub mod markdown;
 pub mod mcp;
 pub mod outcome;

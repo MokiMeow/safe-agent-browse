@@ -42,6 +42,20 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Put tidegate in place: copy it to its own folder, connect your browser,
+    /// and register it with the AI agents on this machine (shown first).
+    Install {
+        /// Make the agent changes without asking.
+        #[arg(long)]
+        yes: bool,
+        /// Your browser for the extension bridge: brave, edge, chrome,
+        /// chromium, or none.
+        #[arg(long, default_value = "brave")]
+        browser: String,
+        /// Do not register with AI agents.
+        #[arg(long)]
+        no_agents: bool,
+    },
     /// Show what tidegate found on this machine and what is missing.
     Doctor,
     /// Check that the action log has not been edited: `tidegate log verify`.
@@ -174,6 +188,7 @@ async fn run(cli: Cli) -> ExitCode {
                 ExitCode::from(2)
             }
         }
+        Command::Install { yes, browser, no_agents } => install_cmd(yes, &browser, no_agents),
         Command::Doctor => {
             let line = |name: &str, found: &Option<std::path::PathBuf>, need: &str| match found {
                 Some(p) => println!("  ok       {name}: {}", p.display()),
@@ -275,6 +290,69 @@ async fn run(cli: Cli) -> ExitCode {
                 },
             }
         }
+    }
+}
+
+fn install_cmd(yes: bool, browser: &str, no_agents: bool) -> ExitCode {
+    use tidegate::install;
+    let exe = match install::install_binary() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("tidegate {} installed at {}", env!("CARGO_PKG_VERSION"), exe.display());
+    if browser != "none" {
+        match tidegate::setup::Browser::parse(browser) {
+            Some(b) => match tidegate::setup::install(b) {
+                Ok(lines) => lines.iter().for_each(|l| println!("{l}")),
+                Err(e) => eprintln!("browser bridge not set up: {e}"),
+            },
+            None => eprintln!("--browser must be brave, edge, chrome, chromium or none"),
+        }
+    }
+    if no_agents {
+        return ExitCode::SUCCESS;
+    }
+    let plan = install::plan_agents(&exe);
+    if plan.is_empty() {
+        println!("\nNo AI agents found (Claude Code, Codex, Cursor, Gemini CLI). Add an MCP server that runs: \"{}\" mcp", exe.display());
+        return ExitCode::SUCCESS;
+    }
+    println!("\nAI agents:");
+    for c in &plan {
+        println!("  {:12} {}", c.agent, c.describe);
+    }
+    let todo: Vec<_> = plan.iter().filter(|c| c.needed()).collect();
+    if todo.is_empty() {
+        return ExitCode::SUCCESS;
+    }
+    if !yes {
+        print!("Make these changes? [y/N] ");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        let mut answer = String::new();
+        let _ = std::io::stdin().read_line(&mut answer);
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            println!("No agent changes made.");
+            return ExitCode::SUCCESS;
+        }
+    }
+    let mut ok = true;
+    for c in todo {
+        match install::apply(c) {
+            Ok(()) => println!("  done     {}", c.agent),
+            Err(e) => {
+                ok = false;
+                println!("  failed   {}: {e}", c.agent);
+            }
+        }
+    }
+    if ok {
+        println!("Restart your agents to pick up tidegate.");
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
