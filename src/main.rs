@@ -106,6 +106,18 @@ enum Command {
         #[arg(long)]
         out: Option<std::path::PathBuf>,
     },
+    /// Web Bot Auth request signing: `botauth init [--agent-url URL]`,
+    /// `botauth directory`, `botauth test`. Signing is used only with
+    /// TIDEGATE_BOT_AUTH=1.
+    Botauth {
+        action: String,
+        /// The HTTPS origin that will host the key directory.
+        #[arg(long)]
+        agent_url: Option<String>,
+        /// For directory: where to write the file.
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+    },
     /// Connect tidegate to your own browser through its extension.
     Extension {
         /// setup, status or remove.
@@ -207,6 +219,7 @@ async fn run(cli: Cli) -> ExitCode {
             }
         }
         Command::Install { yes, browser, no_agents } => install_cmd(yes, &browser, no_agents),
+        Command::Botauth { action, agent_url, out } => botauth_cmd(&action, agent_url, out).await,
         Command::Pap { action, site, text, client_id, name, out } => pap_cmd(policy, &action, site, text, client_id, &name, out).await,
         Command::Doctor => {
             let line = |name: &str, found: &Option<std::path::PathBuf>, need: &str| match found {
@@ -405,6 +418,86 @@ async fn pap_cmd(policy: Policy, action: &str, site: Option<String>, text: Optio
             }
         }
         _ => fail("pap actions: init, docs, info, ask".into()),
+    }
+}
+
+async fn botauth_cmd(action: &str, agent_url: Option<String>, out: Option<std::path::PathBuf>) -> ExitCode {
+    use tidegate::{botauth, identity::vault::Vault};
+    let fail = |e: String| {
+        eprintln!("{e}");
+        ExitCode::FAILURE
+    };
+    match action {
+        "init" => {
+            if let Some(a) = &agent_url {
+                match url::Url::parse(a) {
+                    Ok(u) if u.scheme() == "https" && u.path() == "/" && u.query().is_none() => {}
+                    _ => return fail("--agent-url must be an https:// origin, like https://bots.example.com".into()),
+                }
+            }
+            let mut v = match Vault::open() {
+                Ok(v) => v,
+                Err(e) => return fail(e),
+            };
+            let rec = botauth::Signer::generate_record(agent_url.map(|a| a.trim_end_matches('/').to_string()));
+            v.data.botauth = Some(rec.clone());
+            if let Err(e) = v.save() {
+                return fail(e);
+            }
+            let s = botauth::Signer::from_record(&rec).expect("fresh key");
+            println!("Signing key made (kept in the vault). keyid {}", s.keyid());
+            println!("Run `tidegate botauth directory` and host the file at <agent-url>/.well-known/http-message-signatures-directory,");
+            println!("then turn signing on with TIDEGATE_BOT_AUTH=1.");
+            ExitCode::SUCCESS
+        }
+        "directory" => {
+            let Some(rec) = Vault::open_existing().ok().flatten().and_then(|v| v.data.botauth) else { return fail("no key yet: tidegate botauth init".into()) };
+            let s = botauth::Signer::from_record(&rec).expect("stored key");
+            let dir = out.unwrap_or_else(|| tidegate::bridge::data_dir().join("botauth-public"));
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join("http-message-signatures-directory");
+            match std::fs::write(&path, serde_json::to_string_pretty(&s.directory()).unwrap_or_default()) {
+                Ok(()) => {
+                    println!("{}", path.display());
+                    println!("Serve it with Content-Type: application/http-message-signatures-directory+json");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e.to_string()),
+            }
+        }
+        "test" => {
+            // The signer against Cloudflare's public research verifier, using
+            // the RFC 9421 test key it knows. Nothing about the person is sent.
+            let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build().expect("client");
+            let target = url::Url::parse("https://http-message-signatures-example.research.cloudflare.com/").expect("url");
+            let s = botauth::rfc9421_test_signer(Some("https://http-message-signatures-example.research.cloudflare.com".into()));
+            let check = |headers: Vec<(String, String)>| {
+                let http = http.clone();
+                let target = target.clone();
+                async move {
+                    let mut r = http.get(target);
+                    for (k, v) in headers {
+                        r = r.header(k, v);
+                    }
+                    let body = r.send().await.ok()?.text().await.ok()?;
+                    Some(body.contains("class=\"success\""))
+                }
+            };
+            let good = check(s.headers(&target)).await;
+            let mut bad = s.headers(&target);
+            if let Some(h) = bad.iter_mut().find(|(k, _)| k == "signature") {
+                h.1 = h.1.replacen('A', "B", 1).replacen('a', "b", 1);
+            }
+            let tampered = check(bad).await;
+            println!("valid signature accepted:   {}", good.map(|b| b.to_string()).unwrap_or_else(|| "no answer".into()));
+            println!("tampered signature refused: {}", tampered.map(|b| (!b).to_string()).unwrap_or_else(|| "no answer".into()));
+            if good == Some(true) && tampered == Some(false) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        _ => fail("botauth actions: init, directory, test".into()),
     }
 }
 

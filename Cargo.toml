@@ -42,6 +42,8 @@ rpassword = "7"
 # Personal Agent Protocol: ES256 JOSE.
 p256 = { version = "0.13", features = ["ecdsa"] }
 base64 = "0.22"
+# Web Bot Auth request signatures.
+ed25519-dalek = "2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

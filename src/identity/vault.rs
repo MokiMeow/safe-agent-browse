@@ -31,6 +31,9 @@ pub struct VaultData {
     /// per Company, the User ID and refresh token.
     #[serde(default)]
     pub pap: Option<crate::pap::ClientRecord>,
+    /// The Web Bot Auth signing key, when the person made one.
+    #[serde(default)]
+    pub botauth: Option<crate::botauth::BotAuthRecord>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]

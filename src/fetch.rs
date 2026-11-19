@@ -123,6 +123,8 @@ pub struct Fetcher {
     policy: Policy,
     /// When each host may next be asked: polite pacing.
     pacer: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    /// Web Bot Auth signer, when the person turned signing on.
+    signer: Option<crate::botauth::Signer>,
 }
 
 impl Fetcher {
@@ -147,7 +149,7 @@ impl Fetcher {
             .pool_idle_timeout(Duration::from_secs(60))
             .build()
             .map_err(|e| format!("could not build the HTTP client: {e}"))?;
-        Ok(Self { client, policy, pacer: Default::default() })
+        Ok(Self { client, policy, pacer: Default::default(), signer: crate::botauth::Signer::from_env() })
     }
 
     pub fn policy(&self) -> Policy {
@@ -208,11 +210,13 @@ impl Fetcher {
     }
 
     async fn get_once(&self, url: &Url, accept: &'static str, timeout: Duration) -> Result<Fetched, FetchError> {
-        let resp = self
-            .client
-            .get(url.clone())
-            .header(ACCEPT, accept)
-            .timeout(timeout)
+        let mut req = self.client.get(url.clone()).header(ACCEPT, accept).timeout(timeout);
+        if let Some(s) = &self.signer {
+            for (k, v) in s.headers(url) {
+                req = req.header(k, v);
+            }
+        }
+        let resp = req
             .send()
             .await
             .map_err(classify)?;

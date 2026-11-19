@@ -6,6 +6,7 @@
 //! person), checks the result in code, and reports what it tried.
 
 pub mod boundary;
+pub mod botauth;
 pub mod bridge;
 pub mod policy;
 pub mod setup;
