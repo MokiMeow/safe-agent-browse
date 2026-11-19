@@ -1,0 +1,207 @@
+use std::{process::ExitCode, sync::Arc, time::Duration};
+
+use clap::{Parser, Subcommand};
+use serde_json::json;
+
+use tidegate::{
+    engines::Engines,
+    guard::Policy,
+    mcp::{self, Config, Server},
+    router::{Mode, ReadRequest, Router},
+};
+
+#[derive(Parser)]
+#[command(name = "tidegate", version, about = "A local connection that gives AI agents safe access to the web.")]
+struct Cli {
+    /// Let pages that come back blocked climb to a stealth browser. Use only
+    /// on sites you are allowed to read.
+    #[arg(long, global = true, env = "TIDEGATE_STEALTH")]
+    stealth: bool,
+    /// Allow localhost and private-network targets. Off by default, because
+    /// a page can try to steer an agent there.
+    #[arg(long, global = true, env = "TIDEGATE_ALLOW_PRIVATE")]
+    allow_private: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the MCP server over stdio for an AI agent.
+    Mcp,
+    /// Read one page with the ladder and print the result.
+    Read {
+        url: String,
+        /// auto, fetch or browser.
+        #[arg(long, default_value = "auto")]
+        mode: String,
+        /// Keep navigation, headers and footers.
+        #[arg(long)]
+        full_page: bool,
+        /// Print the JSON result instead of the markdown.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show what tidegate found on this machine and what is missing.
+    Doctor,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    tie_children_to_this_process();
+    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("could not start the runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    rt.block_on(run(cli))
+}
+
+async fn run(cli: Cli) -> ExitCode {
+    let policy = if cli.allow_private { Policy::AllowPrivate } else { Policy::PublicOnly };
+    let engines = Engines::detect();
+    match cli.command {
+        Command::Mcp => {
+            let server = match Server::new(Config { policy, stealth_allowed: cli.stealth }, engines) {
+                Ok(s) => Arc::new(s),
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match mcp::run(server).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::Read { url, mode, full_page, json } => {
+            let router = match Router::new(policy, engines) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mode = match mode.as_str() {
+                "fetch" => Mode::Fetch,
+                "browser" => Mode::Browser,
+                _ => Mode::Auto,
+            };
+            let req = ReadRequest { url, mode, main_only: !full_page, stealth_allowed: cli.stealth, timeout: Duration::from_secs(30) };
+            let r = router.read(&req).await;
+            if json {
+                let mut v = serde_json::to_value(&r).unwrap_or_default();
+                v["markdown"] = json!(r.markdown);
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            } else {
+                eprintln!("status: {:?} ({}) via {}", r.status, r.reason, r.route.as_deref().unwrap_or("-"));
+                for a in &r.attempts {
+                    eprintln!("  {} -> {:?}: {} ({} ms)", a.route, a.status, a.reason, a.ms);
+                }
+                if let Some(p) = &r.protocol {
+                    eprintln!("  {} publishes poppy.json {} (apis: {})", p.organization, p.version, p.apis.join("; "));
+                }
+                println!("{}", r.markdown);
+            }
+            if r.status == tidegate::outcome::Status::Ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(2)
+            }
+        }
+        Command::Doctor => {
+            let line = |name: &str, found: &Option<std::path::PathBuf>, need: &str| match found {
+                Some(p) => println!("  ok       {name}: {}", p.display()),
+                None => println!("  missing  {name}: {need}"),
+            };
+            println!("tidegate {}", env!("CARGO_PKG_VERSION"));
+            line("browser", &engines.browser, "install Microsoft Edge, Chrome, Brave or Chromium, or set TIDEGATE_BROWSER");
+            line("firecrawl-local", &engines.firecrawl, "the browser rung of web_read; set TIDEGATE_FIRECRAWL to its path");
+            line("agent-browser", &engines.agent_browser, "browser sessions; `npm i -g agent-browser` or set TIDEGATE_AGENT_BROWSER");
+            println!("  policy   {}", if cli.allow_private { "private targets allowed" } else { "public internet only" });
+            println!("  stealth  {}", if cli.stealth { "on" } else { "off" });
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+/// On Windows, put this process in a job object that kills its children
+/// (browser engines) when it ends for any reason, so nothing is left running.
+fn tie_children_to_this_process() {
+    #[cfg(windows)]
+    win_job::assign();
+}
+
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    type Handle = *mut c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicLimit {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_ops: u64,
+        write_ops: u64,
+        other_ops: u64,
+        read_bytes: u64,
+        write_bytes: u64,
+        other_bytes: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ExtendedLimit {
+        basic: BasicLimit,
+        io: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> Handle;
+        fn SetInformationJobObject(job: Handle, class: i32, info: *mut c_void, len: u32) -> i32;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn GetCurrentProcess() -> Handle;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    pub fn assign() {
+        // SAFETY: Win32 calls with a correctly sized, zeroed struct. The job
+        // handle is kept open on purpose: the system closes it when this
+        // process exits, and that is what ends the children.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if job.is_null() {
+                return;
+            }
+            let mut info = ExtendedLimit::default();
+            info.basic.limit_flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            let ok = SetInformationJobObject(job, 9, &mut info as *mut _ as *mut c_void, std::mem::size_of::<ExtendedLimit>() as u32);
+            if ok == 0 || AssignProcessToJobObject(job, GetCurrentProcess()) == 0 {
+                CloseHandle(job);
+            }
+        }
+    }
+}

@@ -1,0 +1,295 @@
+//! The read ladder: the safest route that works, with every step recorded.
+//!
+//! 1. Discover what the company offers agents (poppy.json), in parallel.
+//! 2. Plain fetch. Cheapest; most pages end here.
+//! 3. A real browser (Firecrawl Local), when the fetch was blocked, empty or
+//!    failed; with stealth allowed, it may climb to its stealth browser.
+//! 4. Otherwise report what happened and what would unlock it.
+
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use url::Url;
+
+use crate::{
+    discover::{Discovery, Protocol},
+    engines::{firecrawl, Engines},
+    fetch::{FetchError, Fetcher},
+    guard,
+    markdown,
+    outcome::{classify, Attempt, Status},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Fetch, then a browser, then (if allowed) stealth.
+    Auto,
+    /// Plain fetch only.
+    Fetch,
+    /// Straight to a browser.
+    Browser,
+}
+
+pub struct ReadRequest {
+    pub url: String,
+    pub mode: Mode,
+    pub main_only: bool,
+    pub stealth_allowed: bool,
+    pub timeout: Duration,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ReadResult {
+    pub url: String,
+    pub final_url: Option<String>,
+    pub title: Option<String>,
+    pub status: Status,
+    pub reason: String,
+    /// The route that produced the content ("fetch", "browser", "stealth-browser").
+    pub route: Option<String>,
+    pub attempts: Vec<Attempt>,
+    /// What the company offers agents, if it publishes poppy.json.
+    pub protocol: Option<Protocol>,
+    /// What could unlock a page that did not come back as real content.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
+    #[serde(skip)]
+    pub markdown: String,
+    pub hidden_removed: usize,
+}
+
+pub struct Router {
+    pub fetcher: Fetcher,
+    pub discovery: Discovery,
+    pub engines: Engines,
+}
+
+impl Router {
+    pub fn new(policy: guard::Policy, engines: Engines) -> Result<Self, String> {
+        Ok(Self { fetcher: Fetcher::new(policy)?, discovery: Discovery::new(), engines })
+    }
+
+    pub async fn read(&self, req: &ReadRequest) -> ReadResult {
+        let mut result = ReadResult {
+            url: req.url.clone(),
+            final_url: None,
+            title: None,
+            status: Status::Failed,
+            reason: String::new(),
+            route: None,
+            attempts: Vec::new(),
+            protocol: None,
+            next_step: None,
+            markdown: String::new(),
+            hidden_removed: 0,
+        };
+        let url = match parse_url(&req.url) {
+            Ok(u) => u,
+            Err(e) => {
+                result.reason = e;
+                return result;
+            }
+        };
+        if let Err(e) = guard::check_url(&url, self.fetcher.policy()) {
+            result.status = Status::Refused;
+            result.reason = e.0;
+            return result;
+        }
+
+        let discovery = self.discovery.poppy(&self.fetcher, &url);
+        let first = async {
+            if req.mode == Mode::Browser {
+                None
+            } else {
+                Some(self.try_fetch(&url, req).await)
+            }
+        };
+        let (protocol, fetched) = tokio::join!(discovery, first);
+        result.protocol = protocol;
+
+        if let Some((attempt, page)) = fetched {
+            let done = attempt.status == Status::Ok;
+            result.attempts.push(attempt);
+            if let Some(page) = page {
+                result.apply(page);
+            }
+            if done || req.mode == Mode::Fetch || !result.status.worth_escalating() {
+                result.finish();
+                return result;
+            }
+        }
+
+        // A company that asks agents not to browse gets no browser.
+        if result.protocol.as_ref().map(|p| p.web_disabled).unwrap_or(false) {
+            result.reason = "the site asks agents not to use a browser (poppy.json web.disabled); use its APIs or agent".into();
+            result.finish();
+            return result;
+        }
+
+        match &self.engines.firecrawl {
+            Some(bin) => {
+                let started = Instant::now();
+                let rendered = firecrawl::render(
+                    bin,
+                    self.engines.browser.as_deref(),
+                    url.as_str(),
+                    req.stealth_allowed,
+                    self.fetcher.policy() == guard::Policy::AllowPrivate,
+                    req.timeout,
+                )
+                .await;
+                let ms = started.elapsed().as_millis() as u64;
+                match rendered {
+                    Ok(r) => {
+                        let page = markdown::to_markdown(&r.html, req.main_only);
+                        let (status, reason) = classify(r.status, &page.markdown);
+                        let route = if r.engine.contains("stealth") { "stealth-browser" } else { "browser" };
+                        result.attempts.push(Attempt { route: route.into(), status, reason: reason.clone(), ms });
+                        // Keep the browser's page when it is better than the fetch's.
+                        if status == Status::Ok || result.markdown.is_empty() {
+                            result.apply(Page { status, reason, route, final_url: r.final_url, page });
+                        }
+                    }
+                    Err(e) => result.attempts.push(Attempt { route: "browser".into(), status: Status::Failed, reason: e, ms }),
+                }
+            }
+            None => result.attempts.push(Attempt {
+                route: "browser".into(),
+                status: Status::Failed,
+                reason: "no browser engine installed (run `tidegate doctor`)".into(),
+                ms: 0,
+            }),
+        }
+        if !req.stealth_allowed && result.status.worth_escalating() {
+            result.next_step = Some("stealth is off; a stealth browser or a hand-off to the person may get this page".into());
+        }
+        result.finish();
+        result
+    }
+
+    async fn try_fetch(&self, url: &Url, req: &ReadRequest) -> (Attempt, Option<Page>) {
+        let started = Instant::now();
+        let got = self.fetcher.get(url, req.timeout).await;
+        let ms = started.elapsed().as_millis() as u64;
+        match got {
+            Ok(f) => {
+                let text = f.text();
+                let page = if f.is_html() {
+                    markdown::to_markdown(&text, req.main_only)
+                } else {
+                    markdown::Page { title: None, markdown: text.trim().to_string(), hidden_removed: 0 }
+                };
+                let (mut status, mut reason) = classify(Some(f.status), &page.markdown);
+                // A page whose text is tiny next to its HTML is a JavaScript
+                // shell that only a browser can fill in.
+                if status == Status::Ok && f.is_html() && is_js_shell(&text, &page.markdown) {
+                    status = Status::Empty;
+                    reason = "the page builds its content with JavaScript".into();
+                }
+                let attempt = Attempt { route: "fetch".into(), status, reason: reason.clone(), ms };
+                (
+                    attempt,
+                    Some(Page { status, reason, route: "fetch", final_url: Some(f.final_url.to_string()), page }),
+                )
+            }
+            Err(e) => {
+                let reason = e.to_string();
+                // A refused target is final; nothing else may try it.
+                if matches!(e, FetchError::Refused(_)) {
+                    let attempt = Attempt { route: "fetch".into(), status: Status::Refused, reason: reason.clone(), ms };
+                    return (attempt, Some(Page::refused(reason)));
+                }
+                (Attempt { route: "fetch".into(), status: Status::Failed, reason, ms }, None)
+            }
+        }
+    }
+}
+
+struct Page {
+    status: Status,
+    reason: String,
+    route: &'static str,
+    final_url: Option<String>,
+    page: markdown::Page,
+}
+
+impl Page {
+    fn refused(reason: String) -> Self {
+        Page {
+            status: Status::Refused,
+            reason,
+            route: "fetch",
+            final_url: None,
+            page: markdown::Page { title: None, markdown: String::new(), hidden_removed: 0 },
+        }
+    }
+}
+
+impl ReadResult {
+    fn apply(&mut self, p: Page) {
+        self.status = p.status;
+        self.reason = p.reason;
+        self.route = Some(p.route.to_string());
+        if p.final_url.is_some() {
+            self.final_url = p.final_url;
+        }
+        self.title = p.page.title;
+        self.markdown = p.page.markdown;
+        self.hidden_removed = p.page.hidden_removed;
+    }
+
+    fn finish(&mut self) {
+        if self.reason.is_empty() {
+            if let Some(a) = self.attempts.last() {
+                self.reason = a.reason.clone();
+                self.status = a.status;
+            }
+        }
+        if self.status != Status::Ok {
+            self.route = self.attempts.last().map(|a| a.route.clone());
+        }
+    }
+}
+
+/// True when visible text is a tiny share of a sizeable HTML page that has
+/// scripts: the content is waiting in JavaScript.
+pub fn is_js_shell(html: &str, markdown: &str) -> bool {
+    let visible = crate::outcome::visible_chars(markdown);
+    if visible >= 1500 {
+        return false;
+    }
+    let lower = html.to_ascii_lowercase();
+    if !lower.contains("<script") {
+        return false;
+    }
+    let mount = ["id=\"root\"", "id=\"app\"", "id=\"__next\"", "id=\"__nuxt\"", "ng-version", "<app-root"]
+        .iter()
+        .any(|m| lower.contains(m));
+    (mount && visible < 400) || visible < 60 || (html.len() > 20_000 && (visible as f64) < html.len() as f64 * 0.01)
+}
+
+pub fn parse_url(input: &str) -> Result<Url, String> {
+    let s = input.trim();
+    let with_scheme = if s.contains("://") { s.to_string() } else { format!("https://{s}") };
+    Url::parse(&with_scheme).map_err(|e| format!("'{input}' is not a URL: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn js_shells() {
+        let shell = format!("<html><body><div id=\"root\"></div><script src=a.js></script>{}</body></html>", " ".repeat(100));
+        assert!(is_js_shell(&shell, "Loading"));
+        let article = "word ".repeat(500);
+        assert!(!is_js_shell("<html><script></script><p>..</p></html>", &article));
+        assert!(!is_js_shell("<html><p>Short static page</p></html>", "Short static page here"));
+    }
+
+    #[test]
+    fn urls() {
+        assert_eq!(parse_url("example.com").unwrap().as_str(), "https://example.com/");
+        assert!(parse_url("http://[bad").is_err());
+    }
+}
