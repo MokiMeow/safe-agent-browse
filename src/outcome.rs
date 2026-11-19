@@ -69,6 +69,11 @@ const BOT_CHECK_PHRASES: &[&str] = &[
     "access denied",
     "request unsuccessful. incapsula",
     "captcha",
+    // AWS WAF (IMDb) and edge block pages (eBay).
+    "confirm you are human",
+    "complete the security check",
+    "verifies that you are not a bot",
+    "something went wrong on our end",
     // Image challenges (DuckDuckGo and similar).
     "made by a human",
     "complete the following challenge",

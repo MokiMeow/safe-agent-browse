@@ -187,6 +187,10 @@ impl Router {
                     status = Status::Empty;
                     reason = "very little text for a large page; the content may be behind a dialog or still loading".into();
                 }
+                if status == Status::Ok && too_little(&page.markdown) {
+                    status = Status::Empty;
+                    reason = format!("only {} characters of text: likely an error or block page", crate::outcome::visible_chars(&page.markdown));
+                }
                 result.attempts.push(Attempt { route: route.into(), status, reason: reason.clone(), ms });
                 // Keep the browser's page when it beats what came before.
                 if status == Status::Ok || result.markdown.is_empty() {
@@ -226,6 +230,10 @@ impl Router {
                 if status == Status::Ok && f.is_html() && is_js_shell(&text, &page.markdown) {
                     status = Status::Empty;
                     reason = "the page builds its content with JavaScript".into();
+                }
+                if status == Status::Ok && too_little(&page.markdown) {
+                    status = Status::Empty;
+                    reason = format!("only {} characters of text: likely an error or block page", crate::outcome::visible_chars(&page.markdown));
                 }
                 // "Redirecting to ..." stubs send the visitor on with script.
                 if status == Status::Ok && is_redirect_stub(&page.markdown) {
@@ -291,6 +299,12 @@ pub fn meta_refresh_target(html: &str, base: &Url) -> Option<Url> {
         return None;
     }
     base.join(u).ok()
+}
+
+/// Under 100 visible characters is not a page worth stopping at: block
+/// pages and error stubs are that short. (example.com, about 180, is not.)
+pub fn too_little(markdown: &str) -> bool {
+    crate::outcome::visible_chars(markdown) < 100
 }
 
 /// A rendered page of 100 KB or more that yields under 300 visible
@@ -382,6 +396,18 @@ pub fn parse_url(input: &str) -> Result<Url, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_pages_are_not_content_but_small_real_pages_are() {
+        let example = "# Example Domain\n\nThis domain is for use in documentation examples without needing permission. Avoid use in operations.\n\n[Learn more](https://iana.org/domains/example)";
+        assert!(!too_little(example));
+        assert_eq!(crate::outcome::classify(Some(200), example).0, crate::outcome::Status::Ok);
+        let ebay = "SORRY\n\nSomething went wrong on our end\n\n---\n\n0.291cc517.1795103718.6641e6e2\n\n---\n\nPlease go back and try again.";
+        assert_eq!(crate::outcome::classify(Some(200), ebay).0, crate::outcome::Status::Challenged);
+        let imdb = "Let's confirm you are human\n\nComplete the security check before continuing. This step verifies that you are not a bot.";
+        assert_eq!(crate::outcome::classify(Some(200), imdb).0, crate::outcome::Status::Challenged);
+        assert!(too_little("SORRY"));
+    }
 
     #[test]
     fn js_shells() {
