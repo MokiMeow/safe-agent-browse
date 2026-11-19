@@ -192,10 +192,28 @@ async fn run(cli: Cli) -> ExitCode {
                             println!("{l}");
                         }
                         // A running extension keeps its old code until reloaded.
-                        // Reloading it from code was tried and can leave a
-                        // command-line-loaded copy disabled, so the person does it.
-                        if tidegate::bridge::Client::default().call("ping", json!({}), Duration::from_secs(3)).await.is_ok() {
-                            println!("The extension is running: press its reload button on the extensions page to use the new files.");
+                        // An unpacked copy reloads itself on request; anything
+                        // else is left for the person to reload.
+                        let client = tidegate::bridge::Client::default();
+                        if client.call("ping", json!({}), Duration::from_secs(3)).await.is_ok() {
+                            match client.call("reload", json!({}), Duration::from_secs(5)).await {
+                                Ok(_) => {
+                                    let mut back = false;
+                                    for _ in 0..20 {
+                                        tokio::time::sleep(Duration::from_millis(750)).await;
+                                        if client.call("ping", json!({}), Duration::from_secs(2)).await.is_ok() {
+                                            back = true;
+                                            break;
+                                        }
+                                    }
+                                    if back {
+                                        println!("The extension reloaded itself with the new files.");
+                                    } else {
+                                        println!("The extension was asked to reload but has not reconnected yet; check the extensions page.");
+                                    }
+                                }
+                                Err(_) => println!("The extension is running: press its reload button on the extensions page to use the new files."),
+                            }
                         }
                         ExitCode::SUCCESS
                     }

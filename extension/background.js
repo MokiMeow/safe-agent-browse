@@ -137,6 +137,16 @@ async function onCommand(msg) {
       }
       case "approve":
         return reply(id, true, await askUser(args));
+      case "reload": {
+        // Pick up new files after `tidegate extension setup`. Only an
+        // unpacked ("Load unpacked") copy reloads from disk; a copy loaded
+        // from the command line can end up disabled, so it is left alone.
+        const self = await chrome.management.getSelf();
+        if (self.installType !== "development") return reply(id, false, "NOT_UNPACKED: reload it from the extensions page");
+        reply(id, true, { reloading: true });
+        setTimeout(() => chrome.runtime.reload(), 300);
+        return;
+      }
       default:
         return reply(id, false, `UNKNOWN_COMMAND: ${cmd}`);
     }
