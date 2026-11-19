@@ -49,8 +49,29 @@ impl AgentBrowser {
 
     /// Run one command in a session and return its `data`.
     pub async fn run(&self, session: &str, args: &[&str]) -> Result<Value, AbError> {
+        self.run_with_input(session, args, None).await
+    }
+
+    /// Run commands whose arguments include a secret: they go to
+    /// `agent-browser batch` over stdin, never on a command line, and the
+    /// reply leaves the commands out. The secret is scrubbed from errors.
+    pub async fn run_secret(&self, session: &str, steps: &[Vec<String>], secret: &str) -> Result<Value, AbError> {
+        let input = serde_json::to_string(steps).map_err(|e| AbError(e.to_string()))?;
+        self.run_with_input(session, &["batch", "--bail", "--json", "--omit-command"], Some(input))
+            .await
+            .map_err(|e| AbError(if secret.is_empty() { e.0 } else { e.0.replace(secret, "[hidden]") }))
+    }
+
+    async fn run_with_input(&self, session: &str, args: &[&str], input: Option<String>) -> Result<Value, AbError> {
+        use tokio::io::AsyncWriteExt;
         let mut cmd = Command::new(&self.bin);
         cmd.arg("--session").arg(session).arg("--json").args(args);
+        if let Some(p) = crate::identity::plugin::agent_browser_plugins_env() {
+            cmd.env("AGENT_BROWSER_PLUGINS", p);
+        }
+        cmd.stdin(if input.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() })
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
         cmd.env("AGENT_BROWSER_NO_VERSION_CHECK", "1")
             .env("AGENT_BROWSER_IDLE_TIMEOUT_MS", IDLE_TIMEOUT.as_millis().to_string())
             .env("AGENT_BROWSER_MAX_OUTPUT", self.max_output.to_string())
@@ -59,17 +80,34 @@ impl AgentBrowser {
         if let Some(b) = &self.browser {
             cmd.env("AGENT_BROWSER_EXECUTABLE_PATH", b);
         }
-        let out = tokio::time::timeout(COMMAND_TIMEOUT, cmd.output())
+        let mut child = cmd.spawn().map_err(|e| AbError(format!("could not run agent-browser: {e}")))?;
+        if let Some(input) = input {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(input.as_bytes()).await;
+                drop(stdin);
+            }
+        }
+        let out = tokio::time::timeout(COMMAND_TIMEOUT, child.wait_with_output())
             .await
             .map_err(|_| AbError("the browser did not answer in time".into()))?
             .map_err(|e| AbError(format!("could not run agent-browser: {e}")))?;
         let text = String::from_utf8_lossy(&out.stdout);
-        // The JSON reply is the last non-empty line.
-        let line = text.lines().rev().find(|l| l.trim_start().starts_with('{')).unwrap_or("");
+        // The JSON reply is the last JSON line (an object, or an array for batch).
+        let line = text.lines().rev().find(|l| l.trim_start().starts_with('{') || l.trim_start().starts_with('[')).unwrap_or("");
         let v: Value = serde_json::from_str(line).map_err(|_| {
             let err = String::from_utf8_lossy(&out.stderr);
             AbError(format!("agent-browser gave no JSON reply: {}", err.trim().chars().take(300).collect::<String>()))
         })?;
+        if let Value::Array(items) = &v {
+            // batch: every step must have succeeded.
+            for (i, it) in items.iter().enumerate() {
+                if it.get("success").and_then(Value::as_bool) != Some(true) {
+                    let e = it.get("error").and_then(Value::as_str).unwrap_or("the step failed");
+                    return Err(AbError(format!("step {}: {e}", i + 1)));
+                }
+            }
+            return Ok(v);
+        }
         if v.get("success").and_then(Value::as_bool) == Some(true) {
             Ok(v.get("data").cloned().unwrap_or(Value::Null))
         } else {

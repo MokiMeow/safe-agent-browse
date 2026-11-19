@@ -48,6 +48,29 @@ enum Command {
     Log {
         action: String,
     },
+    /// The agent's own email identities: list, new, inbox <id>, add-imap,
+    /// remove <id>, info.
+    Identity {
+        action: String,
+        id: Option<String>,
+        /// For new: a note on what the identity is for.
+        #[arg(long)]
+        label: Option<String>,
+        /// For inbox: show codes and links instead of hiding them.
+        #[arg(long)]
+        show: bool,
+        /// For add-imap: the mailbox address.
+        #[arg(long)]
+        email: Option<String>,
+        /// For add-imap: the IMAP server, e.g. imap.gmail.com.
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long, default_value_t = 993)]
+        port: u16,
+        /// For add-imap: the sign-in name if it is not the address.
+        #[arg(long)]
+        username: Option<String>,
+    },
     /// Connect tidegate to your own browser through its extension.
     Extension {
         /// setup, status or remove.
@@ -82,6 +105,10 @@ fn main() -> ExitCode {
         // Another extension asked for tidegate's host: refuse.
         Some(false) => return ExitCode::FAILURE,
         None => {}
+    }
+    // Started by agent-browser to hand over one granted login.
+    if args.get(1).map(String::as_str) == Some("ab-plugin") {
+        return ExitCode::from(tidegate::identity::plugin::run_stdio() as u8);
     }
     let cli = Cli::parse();
     tie_children_to_this_process();
@@ -180,6 +207,7 @@ async fn run(cli: Cli) -> ExitCode {
                 }
             }
         }
+        Command::Identity { action, id, label, show, email, host, port, username } => identity_cmd(&action, id, label, show, email, host, port, username).await,
         Command::Extension { action, browser } => {
             let Some(b) = tidegate::setup::Browser::parse(&browser) else {
                 eprintln!("--browser must be brave, edge, chrome or chromium");
@@ -238,6 +266,124 @@ async fn run(cli: Cli) -> ExitCode {
                     }
                 },
             }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn identity_cmd(action: &str, id: Option<String>, label: Option<String>, show: bool, email: Option<String>, host: Option<String>, port: u16, username: Option<String>) -> ExitCode {
+    use tidegate::identity::{self, mail, otp, vault};
+    let fail = |e: String| {
+        eprintln!("{e}");
+        ExitCode::FAILURE
+    };
+    match action {
+        "list" => {
+            let v = match vault::Vault::open_existing() {
+                Ok(v) => v,
+                Err(e) => return fail(e),
+            };
+            let Some(v) = v else {
+                println!("no identities yet (tidegate identity new)");
+                return ExitCode::SUCCESS;
+            };
+            for i in &v.data.identities {
+                let logins: Vec<&String> = i.logins.keys().collect();
+                println!("{:8} {:10} {:40} {}  logins: {:?}", i.id, i.mailbox.kind(), i.email, i.label, logins);
+            }
+            ExitCode::SUCCESS
+        }
+        "new" => match identity::new_throwaway(label.as_deref().unwrap_or("")).await {
+            Ok(i) => {
+                println!("{}  {}", i.id, i.email);
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(e),
+        },
+        "inbox" => {
+            let Some(id) = id else { return fail("usage: tidegate identity inbox <id> [--show]".into()) };
+            let ident = match vault::Vault::open_existing() {
+                Ok(Some(v)) => match v.get(&id) {
+                    Some(i) => i.clone(),
+                    None => return fail(format!("no identity {id}")),
+                },
+                Ok(None) => return fail("no identities yet".into()),
+                Err(e) => return fail(e),
+            };
+            match mail::recent(&ident.mailbox, &ident.email, 10).await {
+                Ok(mails) => {
+                    println!("{} ({} messages)", ident.email, mails.len());
+                    for m in mails {
+                        let subject = if show { m.subject.clone() } else { otp::mask_subject(&m.subject) };
+                        println!("\n[{}] {}  from {}  ({})", m.id, subject, m.from, mail::age_label(m.received));
+                        let body = if show { m.text.clone() } else { otp::mask(&m.subject, &m.text) };
+                        println!("{}", body.chars().take(600).collect::<String>());
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "add-imap" => {
+            let (Some(email), Some(host)) = (email, host) else {
+                return fail("usage: tidegate identity add-imap --email agent@gmail.com --host imap.gmail.com [--port 993] [--username name] [--label note]\nThe password (for Gmail: an app password) is asked for and never echoed.".into());
+            };
+            let password = match rpassword::prompt_password("Mailbox password (app password for Gmail): ") {
+                Ok(p) if !p.is_empty() => p,
+                _ => return fail("no password given".into()),
+            };
+            let mailbox = vault::Mailbox::Imap { host: host.clone(), port, username: username.unwrap_or_else(|| email.clone()), password };
+            println!("checking the mailbox...");
+            if let Err(e) = mail::recent(&mailbox, &email, 1).await {
+                return fail(format!("could not read the mailbox, nothing saved: {e}"));
+            }
+            let mut v = match vault::Vault::open() {
+                Ok(v) => v,
+                Err(e) => return fail(e),
+            };
+            let new_id = v.new_id();
+            v.data.identities.push(vault::Identity {
+                id: new_id.clone(),
+                label: label.unwrap_or_else(|| "agent mailbox".into()),
+                email: email.clone(),
+                created: vault::now(),
+                mailbox,
+                logins: Default::default(),
+                totp: Default::default(),
+                used: Vec::new(),
+            });
+            match v.save() {
+                Ok(()) => {
+                    println!("saved {new_id}  {email}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "remove" => {
+            let Some(id) = id else { return fail("usage: tidegate identity remove <id>".into()) };
+            let mut v = match vault::Vault::open_existing() {
+                Ok(Some(v)) => v,
+                Ok(None) => return fail("no identities yet".into()),
+                Err(e) => return fail(e),
+            };
+            let Some(pos) = v.data.identities.iter().position(|i| i.id == id) else { return fail(format!("no identity {id}")) };
+            let ident = v.data.identities.remove(pos);
+            if let Err(e) = mail::delete_throwaway(&ident.mailbox, &ident.email).await {
+                eprintln!("note: {e} (removed from the vault anyway)");
+            }
+            match v.save() {
+                Ok(()) => {
+                    println!("removed {id} ({}) and its {} saved logins", ident.email, ident.logins.len());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        _ => {
+            println!("vault: {}", vault::vault_path().display());
+            println!("key:   {}", vault::key_protection());
+            ExitCode::SUCCESS
         }
     }
 }

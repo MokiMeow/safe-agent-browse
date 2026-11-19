@@ -1,8 +1,9 @@
 //! MCP server over stdio: the connection an AI agent talks to.
 //!
-//! Eight tools, kept small so they cost little of the model's context:
-//! `web_read` (the ladder), five browser-session tools (open, snapshot, act,
-//! wait, screenshot, close) and `tidegate_status`. Every page result says
+//! Nine tools, kept small so they cost little of the model's context:
+//! `web_read` (the ladder), six browser-session tools (open, snapshot, act,
+//! wait, screenshot, close), `identity` (the agent's own email identities)
+//! and `tidegate_status`. Every page result says
 //! what happened in code-decided fields, and page text arrives between
 //! untrusted-content markers.
 
@@ -14,6 +15,9 @@ use tokio::{
     sync::Mutex,
 };
 use url::Url;
+
+#[path = "mcp_identity.rs"]
+mod identity_tool;
 
 use crate::{
     boundary, bridge,
@@ -56,6 +60,11 @@ pub struct Server {
     bridge: bridge::Client,
     sites: Mutex<Sites>,
     log: Mutex<ActionLog>,
+    /// One identity action at a time, so vault writes never race.
+    vault_lock: Mutex<()>,
+    /// Link paths that carry a token (verification links tidegate opened):
+    /// replaced in every page result, so the model never sees them.
+    redact: Mutex<Vec<String>>,
 }
 
 fn text_result(v: &Value, is_error: bool) -> Value {
@@ -98,6 +107,8 @@ impl Server {
             bridge: bridge::Client::default(),
             sites: Mutex::new(Sites::load()),
             log: Mutex::new(ActionLog::open()),
+            vault_lock: Mutex::new(()),
+            redact: Mutex::new(Vec::new()),
         })
     }
 
@@ -163,6 +174,7 @@ impl Server {
                 "description": "Close a browser session and give its memory back.",
                 "inputSchema": { "type": "object", "properties": { "session": { "type": "string" } }, "required": ["session"] }
             },
+            identity_tool::tool_schema(),
             {
                 "name": "tidegate_status",
                 "description": "Which engines and browser tidegate found, its network policy, and open sessions.",
@@ -180,6 +192,7 @@ impl Server {
             "browser_wait" => self.browser_wait(a).await,
             "browser_screenshot" => self.browser_screenshot(a).await,
             "browser_close" => self.browser_close(a).await,
+            "identity" => self.identity(a).await,
             "tidegate_status" => self.status().await,
             other => err("UNKNOWN_TOOL", format!("No tool '{other}'.")),
         }
@@ -344,6 +357,27 @@ impl Server {
     /// The page a session shows now, checked against the network policy:
     /// a page that navigated itself somewhere refused is sent to about:blank.
     async fn page_state(&self, ab: &AgentBrowser, name: &str, id: &str, full: bool, max: usize) -> Value {
+        let v = self.page_state_inner(ab, name, id, full, max).await;
+        self.scrub(v).await
+    }
+
+    /// Hide token-carrying link paths in a result.
+    async fn scrub(&self, mut v: Value) -> Value {
+        let hidden = self.redact.lock().await;
+        if hidden.is_empty() {
+            return v;
+        }
+        if let Some(text) = v.pointer("/content/0/text").and_then(Value::as_str) {
+            let mut text = text.to_string();
+            for h in hidden.iter() {
+                text = text.replace(h.as_str(), "/[hidden]");
+            }
+            v["content"][0]["text"] = json!(text);
+        }
+        v
+    }
+
+    async fn page_state_inner(&self, ab: &AgentBrowser, name: &str, id: &str, full: bool, max: usize) -> Value {
         let url = ab.run(name, &["get", "url"]).await.ok().and_then(|d| d.get("url").and_then(Value::as_str).map(str::to_string));
         if let Some(u) = url.as_deref().and_then(|u| Url::parse(u).ok()) {
             if u.scheme() != "about" {
@@ -798,13 +832,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn eight_small_tools() {
+    async fn nine_small_tools() {
         let s = server();
         let r = handle(&s, &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).await.unwrap();
         let tools = r["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 9);
         let size = serde_json::to_string(tools).unwrap().len();
-        assert!(size < 9000, "tool list is {size} chars");
+        assert!(size < 11000, "tool list is {size} chars");
     }
 
     #[tokio::test]
