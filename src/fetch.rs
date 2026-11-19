@@ -23,6 +23,8 @@ pub const USER_AGENT: &str = concat!(
 );
 pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 10;
+/// The least time between two requests to the same host.
+const MIN_GAP: Duration = Duration::from_millis(750);
 const ACCEPT_WITH_MARKDOWN: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,text/markdown;q=0.9,*/*;q=0.8";
 const ACCEPT_HTML: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
 
@@ -50,6 +52,8 @@ pub struct Fetched {
     pub final_url: Url,
     pub content_type: Option<String>,
     pub body: Vec<u8>,
+    /// Retry-After on the response, when it had one.
+    pub retry_after: Option<Duration>,
 }
 
 impl Fetched {
@@ -117,6 +121,8 @@ impl Resolve for GuardedResolver {
 pub struct Fetcher {
     client: Client,
     policy: Policy,
+    /// When each host may next be asked: polite pacing.
+    pacer: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
 }
 
 impl Fetcher {
@@ -141,7 +147,7 @@ impl Fetcher {
             .pool_idle_timeout(Duration::from_secs(60))
             .build()
             .map_err(|e| format!("could not build the HTTP client: {e}"))?;
-        Ok(Self { client, policy })
+        Ok(Self { client, policy, pacer: Default::default() })
     }
 
     pub fn policy(&self) -> Policy {
@@ -153,7 +159,22 @@ impl Fetcher {
     /// the HTML site has.
     pub async fn get(&self, url: &Url, timeout: Duration) -> Result<Fetched, FetchError> {
         guard::check_url(url, self.policy).map_err(|e| FetchError::Refused(e.0))?;
-        let first = self.get_once(url, ACCEPT_WITH_MARKDOWN, timeout).await?;
+        let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+        self.pace(&host).await;
+        let mut first = self.get_once(url, ACCEPT_WITH_MARKDOWN, timeout).await?;
+        // A short Retry-After on 429/503 is honoured once; a long one is
+        // remembered so the next request to the host waits it out.
+        if matches!(first.status, 429 | 503) {
+            if let Some(wait) = first.retry_after {
+                if wait <= Duration::from_secs(10) {
+                    tokio::time::sleep(wait).await;
+                    self.pace(&host).await;
+                    first = self.get_once(url, ACCEPT_WITH_MARKDOWN, timeout).await?;
+                } else {
+                    self.hold(&host, wait.min(Duration::from_secs(120)));
+                }
+            }
+        }
         if matches!(first.status, 404 | 406) {
             if let Ok(second) = self.get_once(url, ACCEPT_HTML, timeout).await {
                 if (200..300).contains(&second.status) {
@@ -162,6 +183,28 @@ impl Fetcher {
             }
         }
         Ok(first)
+    }
+
+    /// Wait until this host may be asked again, then book the next slot.
+    async fn pace(&self, host: &str) {
+        let wait = {
+            let mut m = self.pacer.lock().unwrap_or_else(|e| e.into_inner());
+            let now = std::time::Instant::now();
+            let next = m.get(host).copied().unwrap_or(now).max(now);
+            m.insert(host.to_string(), next + MIN_GAP);
+            if m.len() > 4096 {
+                m.retain(|_, t| *t > now);
+            }
+            next - now
+        };
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    fn hold(&self, host: &str, d: Duration) {
+        let mut m = self.pacer.lock().unwrap_or_else(|e| e.into_inner());
+        m.insert(host.to_string(), std::time::Instant::now() + d);
     }
 
     async fn get_once(&self, url: &Url, accept: &'static str, timeout: Duration) -> Result<Fetched, FetchError> {
@@ -176,6 +219,8 @@ impl Fetcher {
         let status = resp.status().as_u16();
         let final_url = resp.url().clone();
         let content_type = resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
+        // Seconds form only; an HTTP date is treated as "a while".
+        let retry_after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(|s| s.trim().parse::<u64>().map(Duration::from_secs).unwrap_or(Duration::from_secs(60)));
         if resp.content_length().map(|l| l as usize > MAX_BODY_BYTES).unwrap_or(false) {
             return Err(FetchError::TooLarge);
         }
@@ -188,7 +233,7 @@ impl Fetcher {
             }
             body.extend_from_slice(&chunk);
         }
-        Ok(Fetched { status, final_url, content_type, body })
+        Ok(Fetched { status, final_url, content_type, body, retry_after })
     }
 }
 
@@ -227,12 +272,15 @@ mod tests {
                     let mut buf = vec![0u8; 4096];
                     let n = s.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
-                    let (status, body) = if reply == "md404" && req.contains("text/markdown") {
-                        ("404 Not Found", "<h1>Not Found</h1>")
+                    static HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                    let (status, body, extra) = if reply == "md404" && req.contains("text/markdown") {
+                        ("404 Not Found", "<h1>Not Found</h1>", "")
+                    } else if reply == "busy-once" && HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        ("429 Too Many Requests", "slow down", "retry-after: 1\r\n")
                     } else {
-                        ("200 OK", "<html><body><h1>Real page</h1></body></html>")
+                        ("200 OK", "<html><body><h1>Real page</h1></body></html>", "")
                     };
-                    let out = format!("HTTP/1.1 {status}\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                    let out = format!("HTTP/1.1 {status}\r\ncontent-type: text/html\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
                     let _ = s.write_all(out.as_bytes()).await;
                 });
             }
@@ -258,5 +306,21 @@ mod tests {
         let got = f.get(&Url::parse(&base).unwrap(), Duration::from_secs(5)).await.unwrap();
         assert_eq!(got.status, 200);
         assert!(got.text().contains("Real page"));
+    }
+
+    #[tokio::test]
+    async fn same_host_requests_are_spaced_and_short_retry_after_is_honoured() {
+        let base = local_server("ok").await;
+        let f = Fetcher::new(Policy::AllowPrivate).unwrap();
+        let u = Url::parse(&base).unwrap();
+        let t = std::time::Instant::now();
+        f.get(&u, Duration::from_secs(5)).await.unwrap();
+        f.get(&u, Duration::from_secs(5)).await.unwrap();
+        assert!(t.elapsed() >= MIN_GAP, "{:?}", t.elapsed());
+
+        let busy = local_server("busy-once").await;
+        let f = Fetcher::new(Policy::AllowPrivate).unwrap();
+        let got = f.get(&Url::parse(&busy).unwrap(), Duration::from_secs(5)).await.unwrap();
+        assert_eq!(got.status, 200, "a 429 with Retry-After: 1 is retried once");
     }
 }
