@@ -14,6 +14,7 @@ pub mod discover;
 pub mod engines;
 pub mod fetch;
 pub mod guard;
+pub mod guard_proxy;
 pub mod identity;
 pub mod install;
 pub mod markdown;

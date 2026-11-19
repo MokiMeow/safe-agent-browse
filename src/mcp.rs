@@ -847,6 +847,9 @@ pub async fn read_line_capped<R: AsyncBufRead + Unpin>(r: &mut R, limit: usize) 
 
 /// Serve MCP on stdin/stdout until stdin closes.
 pub async fn run(server: Arc<Server>) -> Result<(), String> {
+    // Browser sessions go through the guard proxy, so the network policy
+    // covers what their pages do, not only where they navigate.
+    let _ = crate::guard_proxy::ensure(server.config.policy).await;
     let mut reader = BufReader::new(tokio::io::stdin());
     let mut stdout = tokio::io::stdout();
     while let Some(line) = read_line_capped(&mut reader, MAX_LINE_BYTES).await.map_err(|e| e.to_string())? {

@@ -87,10 +87,16 @@ impl AgentBrowser {
         if let Some(b) = &self.browser {
             cmd.env("AGENT_BROWSER_EXECUTABLE_PATH", b);
         }
-        // A stealth session: a real (headed) browser window kept off screen,
-        // without the automation flag, as the read ladder's stealth rung.
+        // Browser launch arguments: all traffic through tidegate's guard
+        // proxy, and for a stealth session a real (headed) window kept off
+        // screen without the automation flag, as the read ladder's stealth rung.
+        let mut launch: Vec<String> = crate::guard_proxy::current().map(crate::guard_proxy::browser_args).unwrap_or_default();
         if is_stealth_session(session) {
-            cmd.env("AGENT_BROWSER_HEADED", "1").env("AGENT_BROWSER_ARGS", STEALTH_ARGS.join("\n"));
+            cmd.env("AGENT_BROWSER_HEADED", "1");
+            launch.extend(STEALTH_ARGS.iter().map(|s| s.to_string()));
+        }
+        if !launch.is_empty() {
+            cmd.env("AGENT_BROWSER_ARGS", launch.join("\n"));
         }
         let mut child = cmd.spawn().map_err(|e| AbError(format!("could not run agent-browser: {e}")))?;
         if let Some(input) = input {
