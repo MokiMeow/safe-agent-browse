@@ -44,18 +44,44 @@ enum Command {
     },
     /// Show what tidegate found on this machine and what is missing.
     Doctor,
+    /// Connect tidegate to your own browser through its extension.
+    Extension {
+        /// setup, status or remove.
+        action: String,
+        /// brave, edge, chrome or chromium.
+        #[arg(long, default_value = "brave")]
+        browser: String,
+    },
+}
+
+fn runtime() -> Option<tokio::runtime::Runtime> {
+    match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => Some(rt),
+        Err(e) => {
+            eprintln!("could not start the runtime: {e}");
+            None
+        }
+    }
 }
 
 fn main() -> ExitCode {
+    // Started by a browser as the extension's native-messaging host.
+    let args: Vec<String> = std::env::args().collect();
+    match tidegate::bridge::launched_as_host(&args) {
+        Some(true) => {
+            let Some(rt) = runtime() else { return ExitCode::FAILURE };
+            return match rt.block_on(tidegate::bridge::run_host()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::FAILURE,
+            };
+        }
+        // Another extension asked for tidegate's host: refuse.
+        Some(false) => return ExitCode::FAILURE,
+        None => {}
+    }
     let cli = Cli::parse();
     tie_children_to_this_process();
-    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
-        Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("could not start the runtime: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let Some(rt) = runtime() else { return ExitCode::FAILURE };
     rt.block_on(run(cli))
 }
 
@@ -125,7 +151,47 @@ async fn run(cli: Cli) -> ExitCode {
             line("agent-browser", &engines.agent_browser, "browser sessions; `npm i -g agent-browser` or set TIDEGATE_AGENT_BROWSER");
             println!("  policy   {}", if cli.allow_private { "private targets allowed" } else { "public internet only" });
             println!("  stealth  {}", if cli.stealth { "on" } else { "off" });
+            let ext = tidegate::bridge::Client::default().call("ping", json!({}), Duration::from_secs(3)).await;
+            match ext {
+                Ok(v) => println!("  ok       your browser: extension {} connected", v.get("version").and_then(|x| x.as_str()).unwrap_or("?")),
+                Err(_) => println!("  missing  your browser: run `tidegate extension setup --browser brave`"),
+            }
             ExitCode::SUCCESS
+        }
+        Command::Extension { action, browser } => {
+            let Some(b) = tidegate::setup::Browser::parse(&browser) else {
+                eprintln!("--browser must be brave, edge, chrome or chromium");
+                return ExitCode::FAILURE;
+            };
+            match action.as_str() {
+                "setup" => match tidegate::setup::install(b) {
+                    Ok(lines) => {
+                        for l in lines {
+                            println!("{l}");
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        ExitCode::FAILURE
+                    }
+                },
+                "remove" => {
+                    let _ = tidegate::setup::uninstall(b);
+                    println!("Registration removed. Remove the extension itself from your browser's extensions page.");
+                    ExitCode::SUCCESS
+                }
+                _ => match tidegate::bridge::Client::default().call("ping", json!({}), Duration::from_secs(3)).await {
+                    Ok(v) => {
+                        println!("connected: tidegate extension {}", v.get("version").and_then(|x| x.as_str()).unwrap_or("?"));
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        println!("not connected: {e}");
+                        ExitCode::from(2)
+                    }
+                },
+            }
         }
     }
 }

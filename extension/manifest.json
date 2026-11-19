@@ -1,0 +1,25 @@
+{
+    "manifest_version":  3,
+    "name":  "tidegate",
+    "version":  "0.1.0",
+    "description":  "Lets your local AI agent use this browser through tidegate, only in its own tab group, only on sites you allow.",
+    "key":  "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmOj4s915/g2X2QNFU9kR9BR1wrulZE/DKkG+Xb3PQ3UFXsr9XeEKIwBY/cg+6XZz2RqlzJg6jZo0w5e5XDpzAfu3bLjo6tFEDSEd2RHmLDUxMvsfzg4WnZTWuDVWSp2A8dEMfG73nzokE1TLEe++8Lsp0YHMzlKNKXT/OoFpjmGmMPdmABshfW8/sN0UVY9Av+lc6ZAlepQ48JkpaE+iFPV8sL0GH1N5mro6jr/vawadKn1+kuXNEUgZ2nZLBN6mIJeJM3u7S5bS+kKeMOpO+q0WtLk6nA55t47IGpdp5GGZhoXm4z0O6K1Ocv4woyKSwCXeIlWa71pBKnvd9Q+bAwIDAQAB",
+    "minimum_chrome_version":  "120",
+    "permissions":  [
+                        "nativeMessaging",
+                        "tabs",
+                        "tabGroups",
+                        "scripting",
+                        "storage"
+                    ],
+    "host_permissions":  [
+                             "http://*/*",
+                             "https://*/*"
+                         ],
+    "background":  {
+                       "service_worker":  "background.js"
+                   },
+    "action":  {
+                   "default_title":  "tidegate"
+               }
+}

@@ -26,6 +26,7 @@ clap = { version = "4", features = ["derive", "env"] }
 htmd = "0.6"
 lol_html = "2"
 uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

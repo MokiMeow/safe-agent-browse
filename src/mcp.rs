@@ -16,12 +16,24 @@ use tokio::{
 use url::Url;
 
 use crate::{
-    boundary,
+    boundary, bridge,
     engines::{agent_browser::AgentBrowser, Engines},
     guard::{self, Policy},
     outcome::{classify, Status},
+    policy::{site_of, ActionLog, Sites},
     router::{parse_url, Mode, ReadRequest, Router},
 };
+
+/// A browser session: one of tidegate's own browsers, or a tab in the
+/// person's browser through the extension.
+#[derive(Clone)]
+enum Session {
+    Agent(String),
+    Mine { tab: i64, refs: Value },
+}
+
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(150);
+const MINE_TIMEOUT: Duration = Duration::from_secs(60);
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
@@ -38,8 +50,10 @@ pub struct Server {
     router: Router,
     config: Config,
     browser: Option<AgentBrowser>,
-    /// tidegate session id -> agent-browser session name.
-    sessions: Mutex<HashMap<String, String>>,
+    sessions: Mutex<HashMap<String, Session>>,
+    bridge: bridge::Client,
+    sites: Mutex<Sites>,
+    log: Mutex<ActionLog>,
 }
 
 fn text_result(v: &Value, is_error: bool) -> Value {
@@ -74,7 +88,15 @@ impl Server {
             .clone()
             .map(|bin| AgentBrowser::new(bin, engines.browser.clone(), MAX_CHARS_CEILING));
         let router = Router::new(config.policy, engines)?;
-        Ok(Self { router, config, browser, sessions: Mutex::new(HashMap::new()) })
+        Ok(Self {
+            router,
+            config,
+            browser,
+            sessions: Mutex::new(HashMap::new()),
+            bridge: bridge::Client::default(),
+            sites: Mutex::new(Sites::load()),
+            log: Mutex::new(ActionLog::open()),
+        })
     }
 
     pub fn tools(&self) -> Value {
@@ -92,9 +114,10 @@ impl Server {
             },
             {
                 "name": "browser_open",
-                "description": format!("Open a page in a browser session that stays open between calls, for pages you need to click, type or log in to. Returns a session id, the page status, and the interactive elements as refs like @e1. {untrusted}"),
+                "description": format!("Open a page in a browser session that stays open between calls, for pages you need to click, type or sign in to. myBrowser=true uses a tab in the person's own browser, with their logins: they approve each new site, and actions that buy, send or delete; password and payment fields are hidden from you. Returns a session id, the page status, and the interactive elements as refs like @e1. {untrusted}"),
                 "inputSchema": { "type": "object", "properties": {
                     "url": { "type": "string" },
+                    "myBrowser": { "type": "boolean", "description": "Use the person's own browser (their logins) instead of a separate one." },
                     "session": { "type": "string", "description": "Reuse an open session instead of starting one." }
                 }, "required": ["url"] }
             },
@@ -191,13 +214,122 @@ impl Server {
             .ok_or_else(|| err("NO_BROWSER_ENGINE", "agent-browser is not installed; run `tidegate doctor` for setup."))
     }
 
-    async fn session_name(&self, id: &str) -> Result<String, Value> {
+    async fn session(&self, id: &str) -> Result<Session, Value> {
         self.sessions
             .lock()
             .await
             .get(id)
             .cloned()
             .ok_or_else(|| err("NO_SUCH_SESSION", format!("No open session '{id}'. Open one with browser_open.")))
+    }
+
+    async fn session_name(&self, id: &str) -> Result<String, Value> {
+        match self.session(id).await? {
+            Session::Agent(n) => Ok(n),
+            Session::Mine { .. } => Err(err("WRONG_SESSION", "this session is a tab in your browser")),
+        }
+    }
+
+    async fn new_session_id(&self) -> Result<String, Value> {
+        if self.sessions.lock().await.len() >= MAX_SESSIONS {
+            return Err(err("TOO_MANY_SESSIONS", format!("At most {MAX_SESSIONS} sessions; close one first.")));
+        }
+        Ok(format!("s{}", &uuid::Uuid::new_v4().simple().to_string()[..8]))
+    }
+
+    // --- the person's own browser -----------------------------------------
+
+    /// Ask the person before the agent uses a site in their browser, unless
+    /// they already allowed it. Decided here, in code; the page and the
+    /// agent cannot answer for them.
+    async fn approve_site(&self, url: &Url, purpose: &str) -> Result<(), Value> {
+        let Some(site) = site_of(url) else { return Err(err("BAD_REQUEST", "the URL has no host")) };
+        if self.sites.lock().await.allowed(&site) {
+            return Ok(());
+        }
+        let answer = self
+            .bridge
+            .call("approve", json!({ "kind": "site", "host": site, "description": purpose }), APPROVAL_TIMEOUT)
+            .await
+            .map_err(|e| err("BROWSER_NOT_CONNECTED", e))?;
+        let decision = answer.get("decision").and_then(Value::as_str).unwrap_or("deny");
+        self.log.lock().await.record(json!({ "kind": "site-approval", "site": site, "decision": decision }));
+        match decision {
+            "once" | "always" => {
+                self.sites.lock().await.allow(&site, decision == "always");
+                Ok(())
+            }
+            _ => Err(err("USER_DENIED", format!("The person did not allow the agent to use {site}."))),
+        }
+    }
+
+    /// Turn the extension's page data into the tool result, checking that
+    /// the tab is still on an allowed site.
+    async fn mine_state(&self, id: &str, tab: i64, data: &Value) -> Value {
+        let url = data.get("url").and_then(Value::as_str).unwrap_or("").to_string();
+        if let Ok(u) = Url::parse(&url) {
+            if matches!(u.scheme(), "http" | "https") {
+                let refused = guard::check_url(&u, self.config.policy).err().map(|e| e.0);
+                let denied = match refused {
+                    Some(r) => Some(r),
+                    None => self.approve_site(&u, &format!("The agent's tab moved to {url}. Let it keep using this site?")).await.err().map(|_| "the person did not allow this site".to_string()),
+                };
+                if let Some(why) = denied {
+                    let _ = self.bridge.call("close", json!({ "tabId": tab }), MINE_TIMEOUT).await;
+                    self.sessions.lock().await.remove(id);
+                    return text_result(&json!({ "session": id, "code": "REFUSED", "error": format!("the tab went to {url} and was closed: {why}") }), true);
+                }
+            }
+        }
+        let refs = data.get("refs").cloned().unwrap_or(json!({}));
+        if let Some(Session::Mine { refs: r, .. }) = self.sessions.lock().await.get_mut(id) {
+            *r = refs.clone();
+        }
+        let title = data.get("title").and_then(Value::as_str).unwrap_or("");
+        let text = data.get("text").and_then(Value::as_str).unwrap_or("");
+        let (status, reason) = classify(None, &format!("{title}\n{text}"));
+        text_result(
+            &json!({
+                "session": id, "browser": "yours", "url": url, "title": title, "status": status, "reason": reason,
+                "refs": refs.as_object().map(|m| m.len()).unwrap_or(0),
+                "truncated": data.get("truncated").cloned().unwrap_or(json!(false)),
+                "snapshot": boundary::wrap(&url, text),
+            }),
+            false,
+        )
+    }
+
+    async fn open_mine(&self, a: &Value, target: Url) -> Value {
+        if let Err(e) = self.approve_site(&target, &format!("Open {} in a tidegate tab and read it.", target)).await {
+            return e;
+        }
+        let id = match arg_str(a, "session") {
+            Some(id) => id.to_string(),
+            None => match self.new_session_id().await {
+                Ok(id) => id,
+                Err(e) => return e,
+            },
+        };
+        let existing = match self.sessions.lock().await.get(&id) {
+            Some(Session::Mine { tab, .. }) => Some(*tab),
+            _ => None,
+        };
+        let res = match existing {
+            Some(tab) => self.bridge.call("goto", json!({ "tabId": tab, "url": target.as_str(), "maxChars": max_chars(a) }), MINE_TIMEOUT).await.map(|d| (tab, d)),
+            None => self
+                .bridge
+                .call("open", json!({ "url": target.as_str(), "maxChars": max_chars(a) }), MINE_TIMEOUT)
+                .await
+                .and_then(|d| d.get("tabId").and_then(Value::as_i64).map(|t| (t, d.clone())).ok_or_else(|| "no tab id".to_string())),
+        };
+        match res {
+            Ok((tab, data)) => {
+                self.sessions.lock().await.insert(id.clone(), Session::Mine { tab, refs: json!({}) });
+                self.log.lock().await.record(json!({ "kind": "open", "session": id, "url": target.as_str() }));
+                self.mine_state(&id, tab, &data).await
+            }
+            Err(e) => err("BROWSER_NOT_CONNECTED", e),
+        }
     }
 
     fn check_target(&self, url: &str) -> Result<Url, Value> {
@@ -240,13 +372,18 @@ impl Server {
     }
 
     async fn browser_open(&self, a: &Value) -> Value {
-        let ab = match self.engine() {
-            Ok(ab) => ab,
-            Err(e) => return e,
-        };
         let Some(url) = arg_str(a, "url") else { return err("BAD_REQUEST", "'url' is required.") };
         let target = match self.check_target(url) {
             Ok(u) => u,
+            Err(e) => return e,
+        };
+        let mine = a.get("myBrowser").and_then(Value::as_bool).unwrap_or(false)
+            || matches!(arg_str(a, "session"), Some(id) if matches!(self.sessions.lock().await.get(id), Some(Session::Mine { .. })));
+        if mine {
+            return self.open_mine(a, target).await;
+        }
+        let ab = match self.engine() {
+            Ok(ab) => ab,
             Err(e) => return e,
         };
         let (id, name) = match arg_str(a, "session") {
@@ -255,13 +392,12 @@ impl Server {
                 Err(e) => return e,
             },
             None => {
-                let mut s = self.sessions.lock().await;
-                if s.len() >= MAX_SESSIONS {
-                    return err("TOO_MANY_SESSIONS", format!("At most {MAX_SESSIONS} sessions; close one first."));
-                }
-                let id = format!("s{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+                let id = match self.new_session_id().await {
+                    Ok(id) => id,
+                    Err(e) => return e,
+                };
                 let name = format!("tidegate-{id}");
-                s.insert(id.clone(), name.clone());
+                self.sessions.lock().await.insert(id.clone(), Session::Agent(name.clone()));
                 (id, name)
             }
         };
@@ -272,6 +408,13 @@ impl Server {
     }
 
     async fn browser_snapshot(&self, a: &Value) -> Value {
+        let id = arg_str(a, "session").unwrap_or("");
+        if let Ok(Session::Mine { tab, .. }) = self.session(id).await {
+            return match self.bridge.call("snapshot", json!({ "tabId": tab, "maxChars": max_chars(a) }), MINE_TIMEOUT).await {
+                Ok(d) => self.mine_state(id, tab, &d).await,
+                Err(e) => err("SNAPSHOT_FAILED", e),
+            };
+        }
         let ab = match self.engine() {
             Ok(ab) => ab,
             Err(e) => return e,
@@ -285,7 +428,67 @@ impl Server {
         self.page_state(ab, &name, id, full, max_chars(a)).await
     }
 
+    async fn act_mine(&self, id: &str, tab: i64, refs: &Value, a: &Value) -> Value {
+        let action = arg_str(a, "action").unwrap_or("");
+        let target = arg_str(a, "target").map(|t| t.trim_start_matches('@').to_string());
+        let needs_target = !matches!(action, "scroll");
+        if needs_target && target.is_none() {
+            return err("BAD_REQUEST", format!("'target' (a ref such as e3) is required for {action}."));
+        }
+        let meta = target.as_deref().and_then(|t| refs.get(t)).cloned().unwrap_or(json!({}));
+        // A control that can buy, send, delete or sign out is approved by the
+        // person each time, with the control's own words shown to them.
+        if meta.get("risky").and_then(Value::as_bool).unwrap_or(false) {
+            let name = meta.get("name").and_then(Value::as_str).unwrap_or("");
+            let site = self
+                .bridge
+                .call("snapshot", json!({ "tabId": tab, "maxChars": 1 }), MINE_TIMEOUT)
+                .await
+                .ok()
+                .and_then(|d| d.get("url").and_then(Value::as_str).and_then(|u| Url::parse(u).ok()))
+                .and_then(|u| site_of(&u))
+                .unwrap_or_default();
+            let description = format!("{action} \"{name}\" on {site}");
+            let answer = self
+                .bridge
+                .call("approve", json!({ "kind": "action", "host": site, "description": description }), APPROVAL_TIMEOUT)
+                .await;
+            let decision = answer.ok().and_then(|v| v.get("decision").and_then(Value::as_str).map(str::to_string)).unwrap_or_else(|| "deny".into());
+            self.log.lock().await.record(json!({ "kind": "action-approval", "session": id, "action": description, "decision": decision }));
+            if decision != "once" {
+                return err("USER_DENIED", format!("The person did not approve: {description}."));
+            }
+        }
+        let args = json!({
+            "tabId": tab, "ref": target, "action": action,
+            "value": a.get("value").cloned().unwrap_or(Value::Null),
+            "submit": a.get("submit").and_then(Value::as_bool).unwrap_or(false),
+        });
+        let res = self.bridge.call("act", args, MINE_TIMEOUT).await;
+        self.log.lock().await.record(json!({
+            "kind": "act", "session": id, "action": action, "target": target,
+            "control": meta.get("name"), "ok": res.is_ok(),
+        }));
+        match res {
+            Ok(d) => self.mine_state(id, tab, &d).await,
+            Err(e) => {
+                let code = if e.starts_with("STALE_REF") {
+                    "STALE_REF"
+                } else if e.starts_with("SENSITIVE_FIELD") {
+                    "SENSITIVE_FIELD"
+                } else {
+                    "ACTION_FAILED"
+                };
+                text_result(&json!({ "session": id, "code": code, "error": e }), true)
+            }
+        }
+    }
+
     async fn browser_act(&self, a: &Value) -> Value {
+        let id = arg_str(a, "session").unwrap_or("");
+        if let Ok(Session::Mine { tab, refs }) = self.session(id).await {
+            return self.act_mine(id, tab, &refs, a).await;
+        }
         let ab = match self.engine() {
             Ok(ab) => ab,
             Err(e) => return e,
@@ -353,6 +556,24 @@ impl Server {
     }
 
     async fn browser_wait(&self, a: &Value) -> Value {
+        let id = arg_str(a, "session").unwrap_or("");
+        if let Ok(Session::Mine { tab, .. }) = self.session(id).await {
+            let ms = a.get("ms").and_then(Value::as_u64).unwrap_or(1000).min(30_000);
+            let Some(text) = arg_str(a, "text") else {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                return text_result(&json!({ "session": id, "waited": true }), false);
+            };
+            let deadline = std::time::Instant::now() + Duration::from_secs(25);
+            while std::time::Instant::now() < deadline {
+                if let Ok(d) = self.bridge.call("snapshot", json!({ "tabId": tab, "maxChars": 200_000 }), MINE_TIMEOUT).await {
+                    if d.get("text").and_then(Value::as_str).unwrap_or("").contains(text) {
+                        return text_result(&json!({ "session": id, "waited": true }), false);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(800)).await;
+            }
+            return text_result(&json!({ "session": id, "code": "WAIT_FAILED", "error": format!("'{text}' did not appear in 25 s") }), true);
+        }
         let ab = match self.engine() {
             Ok(ab) => ab,
             Err(e) => return e,
@@ -379,6 +600,11 @@ impl Server {
 
     async fn browser_screenshot(&self, a: &Value) -> Value {
         use std::io::Read;
+        if let Ok(Session::Mine { .. }) = self.session(arg_str(a, "session").unwrap_or("")).await {
+            // Capturing a tab in the person's browser would bring it to the
+            // front over their work; not offered.
+            return err("NOT_SUPPORTED", "Screenshots are not taken in your own browser; use browser_snapshot.");
+        }
         let ab = match self.engine() {
             Ok(ab) => ab,
             Err(e) => return e,
@@ -403,16 +629,22 @@ impl Server {
     }
 
     async fn browser_close(&self, a: &Value) -> Value {
-        let ab = match self.engine() {
-            Ok(ab) => ab,
-            Err(e) => return e,
-        };
         let id = arg_str(a, "session").unwrap_or("");
-        let name = match self.sessions.lock().await.remove(id) {
-            Some(n) => n,
+        let session = match self.sessions.lock().await.remove(id) {
+            Some(s) => s,
             None => return err("NO_SUCH_SESSION", format!("No open session '{id}'.")),
         };
-        ab.close(&name).await;
+        match session {
+            Session::Agent(name) => {
+                if let Some(ab) = &self.browser {
+                    ab.close(&name).await;
+                }
+            }
+            Session::Mine { tab, .. } => {
+                let _ = self.bridge.call("close", json!({ "tabId": tab }), MINE_TIMEOUT).await;
+                self.log.lock().await.record(json!({ "kind": "close", "session": id }));
+            }
+        }
         text_result(&json!({ "session": id, "closed": true }), false)
     }
 
@@ -431,10 +663,17 @@ impl Server {
     }
 
     pub async fn close_all(&self) {
-        let names: Vec<String> = self.sessions.lock().await.drain().map(|(_, n)| n).collect();
-        if let Some(ab) = &self.browser {
-            for n in names {
-                ab.close(&n).await;
+        let sessions: Vec<Session> = self.sessions.lock().await.drain().map(|(_, s)| s).collect();
+        for s in sessions {
+            match s {
+                Session::Agent(name) => {
+                    if let Some(ab) = &self.browser {
+                        ab.close(&name).await;
+                    }
+                }
+                Session::Mine { tab, .. } => {
+                    let _ = self.bridge.call("close", json!({ "tabId": tab }), Duration::from_secs(5)).await;
+                }
             }
         }
     }
