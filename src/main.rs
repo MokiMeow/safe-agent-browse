@@ -44,6 +44,10 @@ enum Command {
     },
     /// Show what tidegate found on this machine and what is missing.
     Doctor,
+    /// Check that the action log has not been edited: `tidegate log verify`.
+    Log {
+        action: String,
+    },
     /// Connect tidegate to your own browser through its extension.
     Extension {
         /// setup, status or remove.
@@ -158,6 +162,24 @@ async fn run(cli: Cli) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        Command::Log { action } => {
+            let path = tidegate::bridge::data_dir().join("actions.log");
+            if action != "verify" {
+                println!("{}", path.display());
+                return ExitCode::SUCCESS;
+            }
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            match tidegate::policy::verify_log(&text) {
+                Ok(n) => {
+                    println!("ok: {n} entries, chain intact ({})", path.display());
+                    ExitCode::SUCCESS
+                }
+                Err(line) => {
+                    println!("BROKEN at line {line}: the log was edited or truncated ({})", path.display());
+                    ExitCode::from(3)
+                }
+            }
+        }
         Command::Extension { action, browser } => {
             let Some(b) = tidegate::setup::Browser::parse(&browser) else {
                 eprintln!("--browser must be brave, edge, chrome or chromium");
@@ -168,6 +190,12 @@ async fn run(cli: Cli) -> ExitCode {
                     Ok(lines) => {
                         for l in lines {
                             println!("{l}");
+                        }
+                        // A running extension keeps its old code until reloaded.
+                        // Reloading it from code was tried and can leave a
+                        // command-line-loaded copy disabled, so the person does it.
+                        if tidegate::bridge::Client::default().call("ping", json!({}), Duration::from_secs(3)).await.is_ok() {
+                            println!("The extension is running: press its reload button on the extensions page to use the new files.");
                         }
                         ExitCode::SUCCESS
                     }

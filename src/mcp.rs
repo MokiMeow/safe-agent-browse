@@ -29,7 +29,9 @@ use crate::{
 #[derive(Clone)]
 enum Session {
     Agent(String),
-    Mine { tab: i64, refs: Value },
+    /// `url` is the page the last snapshot showed; asking the tab again
+    /// would renumber its refs.
+    Mine { tab: i64, refs: Value, url: String },
 }
 
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(150);
@@ -282,8 +284,9 @@ impl Server {
             }
         }
         let refs = data.get("refs").cloned().unwrap_or(json!({}));
-        if let Some(Session::Mine { refs: r, .. }) = self.sessions.lock().await.get_mut(id) {
+        if let Some(Session::Mine { refs: r, url: u, .. }) = self.sessions.lock().await.get_mut(id) {
             *r = refs.clone();
+            *u = url.clone();
         }
         let title = data.get("title").and_then(Value::as_str).unwrap_or("");
         let text = data.get("text").and_then(Value::as_str).unwrap_or("");
@@ -324,7 +327,7 @@ impl Server {
         };
         match res {
             Ok((tab, data)) => {
-                self.sessions.lock().await.insert(id.clone(), Session::Mine { tab, refs: json!({}) });
+                self.sessions.lock().await.insert(id.clone(), Session::Mine { tab, refs: json!({}), url: String::new() });
                 self.log.lock().await.record(json!({ "kind": "open", "session": id, "url": target.as_str() }));
                 self.mine_state(&id, tab, &data).await
             }
@@ -409,11 +412,15 @@ impl Server {
 
     async fn browser_snapshot(&self, a: &Value) -> Value {
         let id = arg_str(a, "session").unwrap_or("");
-        if let Ok(Session::Mine { tab, .. }) = self.session(id).await {
-            return match self.bridge.call("snapshot", json!({ "tabId": tab, "maxChars": max_chars(a) }), MINE_TIMEOUT).await {
-                Ok(d) => self.mine_state(id, tab, &d).await,
-                Err(e) => err("SNAPSHOT_FAILED", e),
-            };
+        match self.session(id).await {
+            Ok(Session::Mine { tab, .. }) => {
+                return match self.bridge.call("snapshot", json!({ "tabId": tab, "maxChars": max_chars(a) }), MINE_TIMEOUT).await {
+                    Ok(d) => self.mine_state(id, tab, &d).await,
+                    Err(e) => err("SNAPSHOT_FAILED", e),
+                }
+            }
+            Err(e) => return e,
+            Ok(Session::Agent(_)) => {}
         }
         let ab = match self.engine() {
             Ok(ab) => ab,
@@ -428,7 +435,7 @@ impl Server {
         self.page_state(ab, &name, id, full, max_chars(a)).await
     }
 
-    async fn act_mine(&self, id: &str, tab: i64, refs: &Value, a: &Value) -> Value {
+    async fn act_mine(&self, id: &str, tab: i64, refs: &Value, page_url: &str, a: &Value) -> Value {
         let action = arg_str(a, "action").unwrap_or("");
         let target = arg_str(a, "target").map(|t| t.trim_start_matches('@').to_string());
         let needs_target = !matches!(action, "scroll");
@@ -440,14 +447,7 @@ impl Server {
         // person each time, with the control's own words shown to them.
         if meta.get("risky").and_then(Value::as_bool).unwrap_or(false) {
             let name = meta.get("name").and_then(Value::as_str).unwrap_or("");
-            let site = self
-                .bridge
-                .call("snapshot", json!({ "tabId": tab, "maxChars": 1 }), MINE_TIMEOUT)
-                .await
-                .ok()
-                .and_then(|d| d.get("url").and_then(Value::as_str).and_then(|u| Url::parse(u).ok()))
-                .and_then(|u| site_of(&u))
-                .unwrap_or_default();
+            let site = Url::parse(page_url).ok().and_then(|u| site_of(&u)).unwrap_or_default();
             let description = format!("{action} \"{name}\" on {site}");
             let answer = self
                 .bridge
@@ -486,8 +486,10 @@ impl Server {
 
     async fn browser_act(&self, a: &Value) -> Value {
         let id = arg_str(a, "session").unwrap_or("");
-        if let Ok(Session::Mine { tab, refs }) = self.session(id).await {
-            return self.act_mine(id, tab, &refs, a).await;
+        match self.session(id).await {
+            Ok(Session::Mine { tab, refs, url }) => return self.act_mine(id, tab, &refs, &url, a).await,
+            Err(e) => return e,
+            Ok(Session::Agent(_)) => {}
         }
         let ab = match self.engine() {
             Ok(ab) => ab,
@@ -557,7 +559,11 @@ impl Server {
 
     async fn browser_wait(&self, a: &Value) -> Value {
         let id = arg_str(a, "session").unwrap_or("");
-        if let Ok(Session::Mine { tab, .. }) = self.session(id).await {
+        let session = match self.session(id).await {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        if let Session::Mine { tab, .. } = session {
             let ms = a.get("ms").and_then(Value::as_u64).unwrap_or(1000).min(30_000);
             let Some(text) = arg_str(a, "text") else {
                 tokio::time::sleep(Duration::from_millis(ms)).await;
@@ -600,10 +606,12 @@ impl Server {
 
     async fn browser_screenshot(&self, a: &Value) -> Value {
         use std::io::Read;
-        if let Ok(Session::Mine { .. }) = self.session(arg_str(a, "session").unwrap_or("")).await {
+        match self.session(arg_str(a, "session").unwrap_or("")).await {
             // Capturing a tab in the person's browser would bring it to the
             // front over their work; not offered.
-            return err("NOT_SUPPORTED", "Screenshots are not taken in your own browser; use browser_snapshot.");
+            Ok(Session::Mine { .. }) => return err("NOT_SUPPORTED", "Screenshots are not taken in your own browser; use browser_snapshot."),
+            Err(e) => return e,
+            Ok(Session::Agent(_)) => {}
         }
         let ab = match self.engine() {
             Ok(ab) => ab,

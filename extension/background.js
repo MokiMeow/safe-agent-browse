@@ -192,8 +192,14 @@ function pageSnapshot(maxChars) {
     const s = getComputedStyle(el);
     return s.display !== "none" && s.visibility !== "hidden" && s.opacity !== "0";
   };
+  // The accessible name, as a screen reader would read it: aria-label, then
+  // aria-labelledby, then the field's <label>, then its own text.
   const nameOf = (el) => {
-    const t = (el.getAttribute("aria-label") || el.innerText || el.value || el.getAttribute("placeholder") || el.getAttribute("title") || el.getAttribute("alt") || el.name || "").replace(/\s+/g, " ").trim();
+    const labelled = (el.getAttribute("aria-labelledby") || "").split(/\s+/).filter(Boolean)
+      .map((i) => document.getElementById(i)).filter(Boolean).map((n) => n.innerText).join(" ");
+    const label = el.labels && el.labels.length ? [...el.labels].map((l) => l.innerText).join(" ") : "";
+    const own = el.matches("input,textarea,select") ? "" : el.innerText;
+    const t = (el.getAttribute("aria-label") || labelled || label || own || el.getAttribute("placeholder") || el.getAttribute("title") || el.getAttribute("alt") || el.name || "").replace(/\s+/g, " ").trim();
     return t.slice(0, 100);
   };
   const roleOf = (el) => {
