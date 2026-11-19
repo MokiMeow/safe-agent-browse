@@ -128,29 +128,23 @@ impl Router {
 
         match &self.engines.firecrawl {
             Some(bin) => {
-                let started = Instant::now();
-                let rendered = firecrawl::render(
-                    bin,
-                    self.engines.browser.as_deref(),
-                    url.as_str(),
-                    req.stealth_allowed,
-                    self.fetcher.policy() == guard::Policy::AllowPrivate,
-                    req.timeout,
-                )
-                .await;
-                let ms = started.elapsed().as_millis() as u64;
-                match rendered {
-                    Ok(r) => {
-                        let page = markdown::to_markdown(&r.html, req.main_only);
-                        let (status, reason) = classify(r.status, &page.markdown);
-                        let route = if r.engine.contains("stealth") { "stealth-browser" } else { "browser" };
-                        result.attempts.push(Attempt { route: route.into(), status, reason: reason.clone(), ms });
-                        // Keep the browser's page when it is better than the fetch's.
-                        if status == Status::Ok || result.markdown.is_empty() {
-                            result.apply(Page { status, reason, route, final_url: r.final_url, page });
-                        }
+                // A bot wall goes straight to stealth: a headless try rarely
+                // passes one and only burns time, memory and the IP's standing.
+                // A JavaScript shell or redirect stub needs only a browser.
+                let walled = !result.attempts.is_empty()
+                    && matches!(result.status, Status::Challenged | Status::Blocked | Status::Failed);
+                let mut kinds = Vec::new();
+                if !(walled && req.stealth_allowed) {
+                    kinds.push(firecrawl::Kind::Headless);
+                }
+                if req.stealth_allowed {
+                    kinds.push(firecrawl::Kind::Stealth);
+                }
+                for kind in kinds {
+                    let done = self.render(bin, &url, kind, req, &mut result).await;
+                    if done {
+                        break;
                     }
-                    Err(e) => result.attempts.push(Attempt { route: "browser".into(), status: Status::Failed, reason: e, ms }),
                 }
             }
             None => result.attempts.push(Attempt {
@@ -167,9 +161,56 @@ impl Router {
         result
     }
 
+    /// One browser rung. Returns true when it produced real content, or when
+    /// the page cannot be had (refused, not found) and climbing is pointless.
+    async fn render(&self, bin: &std::path::Path, url: &Url, kind: firecrawl::Kind, req: &ReadRequest, result: &mut ReadResult) -> bool {
+        let started = Instant::now();
+        let rendered = firecrawl::render(
+            bin,
+            self.engines.browser.as_deref(),
+            url.as_str(),
+            kind,
+            self.fetcher.policy() == guard::Policy::AllowPrivate,
+            req.timeout,
+        )
+        .await;
+        let ms = started.elapsed().as_millis() as u64;
+        let route = match kind {
+            firecrawl::Kind::Headless => "browser",
+            firecrawl::Kind::Stealth => "stealth-browser",
+        };
+        match rendered {
+            Ok(r) => {
+                let page = markdown::to_markdown(&r.html, req.main_only);
+                let (mut status, mut reason) = classify(r.status, &page.markdown);
+                if status == Status::Ok && is_thin(&r.html, &page.markdown) {
+                    status = Status::Empty;
+                    reason = "very little text for a large page; the content may be behind a dialog or still loading".into();
+                }
+                result.attempts.push(Attempt { route: route.into(), status, reason: reason.clone(), ms });
+                // Keep the browser's page when it beats what came before.
+                if status == Status::Ok || result.markdown.is_empty() {
+                    result.apply(Page { status, reason, route, final_url: r.final_url, page });
+                }
+                status == Status::Ok || !status.worth_escalating()
+            }
+            Err(e) => {
+                result.attempts.push(Attempt { route: route.into(), status: Status::Failed, reason: e, ms });
+                false
+            }
+        }
+    }
+
     async fn try_fetch(&self, url: &Url, req: &ReadRequest) -> (Attempt, Option<Page>) {
         let started = Instant::now();
-        let got = self.fetcher.get(url, req.timeout).await;
+        // The first rung gives up sooner when a browser can take over: some
+        // edges silently drop non-browser connections instead of refusing.
+        let timeout = if req.mode == Mode::Auto && self.engines.firecrawl.is_some() {
+            req.timeout.min(Duration::from_secs(10))
+        } else {
+            req.timeout
+        };
+        let got = self.fetch_following_refresh(url, timeout).await;
         let ms = started.elapsed().as_millis() as u64;
         match got {
             Ok(f) => {
@@ -185,6 +226,11 @@ impl Router {
                 if status == Status::Ok && f.is_html() && is_js_shell(&text, &page.markdown) {
                     status = Status::Empty;
                     reason = "the page builds its content with JavaScript".into();
+                }
+                // "Redirecting to ..." stubs send the visitor on with script.
+                if status == Status::Ok && is_redirect_stub(&page.markdown) {
+                    status = Status::Empty;
+                    reason = "the page only redirects elsewhere".into();
                 }
                 let attempt = Attempt { route: "fetch".into(), status, reason: reason.clone(), ms };
                 (
@@ -203,6 +249,65 @@ impl Router {
             }
         }
     }
+}
+
+impl Router {
+    /// Fetch, following up to three instant `<meta http-equiv="refresh">`
+    /// redirects the way a browser would.
+    async fn fetch_following_refresh(&self, url: &Url, timeout: Duration) -> Result<crate::fetch::Fetched, FetchError> {
+        let mut target = url.clone();
+        for _ in 0..3 {
+            let f = self.fetcher.get(&target, timeout).await?;
+            if !f.is_html() || f.body.len() > 100_000 {
+                return Ok(f);
+            }
+            match meta_refresh_target(&f.text(), &f.final_url) {
+                Some(next) if next != target => target = next,
+                _ => return Ok(f),
+            }
+        }
+        self.fetcher.get(&target, timeout).await
+    }
+}
+
+/// The target of an instant (5 s or less) meta refresh.
+pub fn meta_refresh_target(html: &str, base: &Url) -> Option<Url> {
+    let lower = html.to_ascii_lowercase();
+    let at = lower.find("http-equiv=\"refresh\"").or_else(|| lower.find("http-equiv='refresh'")).or_else(|| lower.find("http-equiv=refresh"))?;
+    let start = lower[..at].rfind("<meta")?;
+    let end = at + lower[at..].find('>')?;
+    let tag = &html[start..end];
+    let tag_lower = &lower[start..end];
+    let content = &tag[tag_lower.find("content=")? + 8..];
+    let content = content.trim_start_matches(['"', '\'']);
+    let delay: f64 = content.split([';', ',']).next()?.trim().parse().ok()?;
+    if delay > 5.0 {
+        return None;
+    }
+    let cl = content.to_ascii_lowercase();
+    let u = &content[cl.find("url=")? + 4..];
+    let u = u.trim_start_matches(['"', '\'']).split(['"', '\'', '>']).next()?.trim();
+    if u.is_empty() {
+        return None;
+    }
+    base.join(u).ok()
+}
+
+/// A rendered page of 100 KB or more that yields under 300 visible
+/// characters: not real content, whatever the status says.
+pub fn is_thin(html: &str, markdown: &str) -> bool {
+    html.len() >= 100_000 && crate::outcome::visible_chars(markdown) < 300
+}
+
+/// A short page whose text says it is sending the visitor elsewhere.
+pub fn is_redirect_stub(markdown: &str) -> bool {
+    if crate::outcome::visible_chars(markdown) > 300 {
+        return false;
+    }
+    let l = markdown.to_lowercase();
+    ["redirecting", "you are being redirected", "if you are not redirected", "click here to continue", "please wait while"]
+        .iter()
+        .any(|p| l.contains(p))
 }
 
 struct Page {
@@ -285,6 +390,16 @@ mod tests {
         let article = "word ".repeat(500);
         assert!(!is_js_shell("<html><script></script><p>..</p></html>", &article));
         assert!(!is_js_shell("<html><p>Short static page</p></html>", "Short static page here"));
+    }
+
+    #[test]
+    fn redirects() {
+        let base = Url::parse("https://www.airbnb.com/s/Paris/homes").unwrap();
+        let html = r#"<html><head><meta http-equiv="refresh" content="0; url=https://www.airbnb.co.in/s/Paris/homes"></head></html>"#;
+        assert_eq!(meta_refresh_target(html, &base).unwrap().as_str(), "https://www.airbnb.co.in/s/Paris/homes");
+        assert!(meta_refresh_target(r#"<meta http-equiv="refresh" content="60; url=/x">"#, &base).is_none());
+        assert!(is_redirect_stub("Redirecting to www.airbnb.co.in"));
+        assert!(!is_redirect_stub(&format!("{} redirecting", "word ".repeat(200))));
     }
 
     #[test]

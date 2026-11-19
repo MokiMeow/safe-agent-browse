@@ -17,23 +17,33 @@ pub struct Rendered {
     pub engine: String,
 }
 
-/// Render a page. `stealth` lets Firecrawl Local climb to its stealth
-/// browser. Firecrawl Cloud is always off: nothing leaves the machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A headless browser that loads no images, fonts or video.
+    Headless,
+    /// Straight to the stealth browser (a real off-screen window), with no
+    /// headless try first: for pages already known to be behind a bot wall.
+    Stealth,
+}
+
+/// Render a page in one browser. Firecrawl Cloud is always off: nothing
+/// leaves the machine.
 pub async fn render(
     bin: &Path,
     browser: Option<&Path>,
     url: &str,
-    stealth: bool,
+    kind: Kind,
     allow_private: bool,
     timeout: Duration,
 ) -> Result<Rendered, String> {
     let mut cmd = Command::new(bin);
-    if stealth {
-        cmd.arg("--stealth");
-    }
-    // Markdown too: Firecrawl Local judges "blocked" from it when deciding
-    // whether to climb to stealth. tidegate converts the raw HTML itself.
-    cmd.args(["--browser", "always", "scrape", url, "--format", "markdown,rawHtml", "--timeout"])
+    match kind {
+        Kind::Headless => cmd.args(["--browser", "always"]),
+        Kind::Stealth => cmd.args(["--stealth", "--browser", "stealth"]),
+    };
+    // Markdown too: Firecrawl Local's own content check reads it. tidegate
+    // converts the raw HTML itself.
+    cmd.args(["scrape", url, "--format", "markdown,rawHtml", "--timeout"])
         .arg(timeout.as_millis().to_string());
     if !allow_private {
         cmd.arg("--public-only");
