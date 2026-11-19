@@ -2,7 +2,9 @@
 //!
 //! Before conversion, everything a person would not see is removed: scripts,
 //! styles, templates, and elements hidden with the `hidden` attribute,
-//! `aria-hidden="true"` or inline `display:none` / `visibility:hidden`.
+//! inline `display:none` / `visibility:hidden`, zero font size or opacity,
+//! off-screen or clipped positioning, and screen-reader-only classes.
+//! (`aria-hidden` is kept: a page behind an open dialog is visible.)
 //! Hidden text is the usual carrier of prompt injection aimed at agents, and
 //! it is never content the person asked for. Optionally navigation, headers,
 //! footers and asides are removed too, leaving the main content.
@@ -29,6 +31,30 @@ const HIDDEN: &[&str] = &[
     "[style*=\"visibility:hidden\"]",
     "[style*=\"visibility: hidden\"]",
     "input[type=\"hidden\"]",
+    // Zero size or zero opacity. Matched with the value's end (";" or end of
+    // the attribute) so 0.5 or 0.9em are not taken for 0.
+    "[style*=\"font-size:0;\"]",
+    "[style*=\"font-size: 0;\"]",
+    "[style*=\"font-size:0px\"]",
+    "[style*=\"font-size: 0px\"]",
+    "[style$=\"font-size:0\"]",
+    "[style$=\"font-size: 0\"]",
+    "[style*=\"opacity:0;\"]",
+    "[style*=\"opacity: 0;\"]",
+    "[style$=\"opacity:0\"]",
+    "[style$=\"opacity: 0\"]",
+    // Pushed off screen or clipped away.
+    "[style*=\"left:-9999px\"]",
+    "[style*=\"left: -9999px\"]",
+    "[style*=\"text-indent:-9999px\"]",
+    "[style*=\"text-indent: -9999px\"]",
+    "[style*=\"clip:rect(0,0,0,0)\"]",
+    "[style*=\"clip: rect(0, 0, 0, 0)\"]",
+    "[style*=\"clip:rect(0 0 0 0)\"]",
+    "[style*=\"clip: rect(0 0 0 0)\"]",
+    // Utility classes that are invisible at every screen size.
+    ".sr-only",
+    ".visually-hidden",
 ];
 const FURNITURE: &str = "nav, header, footer, aside, [role=\"navigation\"], [role=\"banner\"], [role=\"contentinfo\"]";
 
