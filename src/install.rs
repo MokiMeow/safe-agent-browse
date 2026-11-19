@@ -16,6 +16,9 @@ use serde_json::{json, Value};
 
 use crate::bridge::{data_dir, ensure_private_dir};
 
+/// The agent-browser release tidegate is tested against.
+pub const AGENT_BROWSER_VERSION: &str = "0.43.0";
+
 pub fn bin_dir() -> PathBuf {
     data_dir().join("bin")
 }
@@ -145,6 +148,17 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
 /// Work out what registering tidegate with each installed agent would change.
 pub fn plan_agents(exe: &Path) -> Vec<AgentChange> {
     let mut out = Vec::new();
+    // Browser sessions need agent-browser; offer the version tidegate is
+    // tested with when npm is there and it is missing.
+    if crate::engines::Engines::detect().agent_browser.is_none() {
+        if let Some(npm) = find_on_path("npm") {
+            out.push(AgentChange {
+                agent: "agent-browser",
+                describe: format!("run: npm install -g agent-browser@{AGENT_BROWSER_VERSION} (browser sessions)"),
+                kind: Kind::Command(vec![npm.to_string_lossy().into_owned(), "install".into(), "-g".into(), format!("agent-browser@{AGENT_BROWSER_VERSION}")]),
+            });
+        }
+    }
     let Some(home) = home() else { return out };
 
     if let Some(claude) = find_on_path("claude") {

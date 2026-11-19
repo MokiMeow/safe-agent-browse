@@ -32,6 +32,15 @@ const HIDDEN: &[&str] = &[
 ];
 const FURNITURE: &str = "nav, header, footer, aside, [role=\"navigation\"], [role=\"banner\"], [role=\"contentinfo\"]";
 
+/// Remove images whose source is an inline `data:` URI: base64 noise that
+/// costs the model context and carries no content.
+fn drop_inline_images(md: &str) -> String {
+    use std::sync::OnceLock;
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r"!\[[^\]]*\]\((?:<data:[^>]*>|data:[^)\s]*)\)").expect("valid regex"));
+    re.replace_all(md, "").into_owned()
+}
+
 /// Convert an HTML document to markdown.
 pub fn to_markdown(html: &str, main_only: bool) -> Page {
     let title: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
@@ -72,7 +81,7 @@ pub fn to_markdown(html: &str, main_only: bool) -> Page {
     .unwrap_or_else(|_| html.to_string());
 
     let markdown = htmd::convert(&cleaned).unwrap_or_default();
-    let markdown = tidy(&markdown);
+    let markdown = tidy(&drop_inline_images(&markdown));
     let title_text = title.borrow().split_whitespace().collect::<Vec<_>>().join(" ");
     let hidden_removed = *hidden.borrow();
     Page {
@@ -122,6 +131,15 @@ mod tests {
             assert!(!page.markdown.contains(bad), "{bad} leaked: {}", page.markdown);
         }
         assert_eq!(page.hidden_removed, 4);
+    }
+
+    #[test]
+    fn inline_data_images_are_dropped_and_not_counted() {
+        let html = r#"<html><body><img src="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIj8+"><p>Jobs</p><img src="https://x.test/a.png" alt="logo"></body></html>"#;
+        let page = to_markdown(html, false);
+        assert!(!page.markdown.contains("data:"), "{}", page.markdown);
+        assert!(page.markdown.contains("Jobs"));
+        assert_eq!(crate::outcome::visible_chars("![](<data:image/svg+xml;base64,AAAA>) [Home](https://x.test/very/long/path) Jobs"), "[Home]Jobs".len());
     }
 
     #[test]

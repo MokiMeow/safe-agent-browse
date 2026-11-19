@@ -28,6 +28,20 @@ Status: early. Phases 1 to 5 of the plan below are in place and tested on Window
 - **Treats page text as data.** Hidden text (the usual carrier of prompt injection) is removed
   before the model sees a page, and page text arrives between markers the page cannot forge.
 
+## Install
+
+From a checkout, one command builds tidegate, puts it in its own folder, connects your browser
+and registers it with the AI agents it finds (Claude Code, Codex, Cursor, Gemini CLI). Every
+agent change is listed first and backed up; nothing needs administrator rights.
+
+```sh
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1   # Windows
+sh scripts/install.sh                                          # macOS, Linux
+```
+
+Or, with a built binary: `tidegate install` (add `--yes` to skip the question, `--browser none`
+to skip the browser bridge).
+
 ## Use it
 
 ```sh

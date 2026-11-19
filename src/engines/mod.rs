@@ -89,7 +89,49 @@ impl Engines {
         let cargo_bin = |n: &str| h.as_ref().map(|h| h.join(".cargo").join("bin").join(n)).into_iter().collect::<Vec<_>>();
         let fc_name = if cfg!(windows) { "firecrawl-local.exe" } else { "firecrawl-local" };
         let firecrawl = find_program("TIDEGATE_FIRECRAWL", &["firecrawl-local"], &cargo_bin(fc_name));
-        let agent_browser = find_program("TIDEGATE_AGENT_BROWSER", &["agent-browser"], &[]);
+        let own = crate::bridge::data_dir().join("engines").join(if cfg!(windows) { "agent-browser.exe" } else { "agent-browser" });
+        let agent_browser = find_program("TIDEGATE_AGENT_BROWSER", &["agent-browser"], &[own]).map(|p| native_agent_browser(&p).unwrap_or(p));
         Self { browser: find_browser(), firecrawl, agent_browser }
     }
+}
+
+/// npm installs agent-browser as a script shim that starts Node, which then
+/// runs the native binary. Calling the native binary directly saves a Node
+/// start on every browser action.
+fn native_agent_browser(found: &Path) -> Option<PathBuf> {
+    let ext = found.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if ext == "exe" || (!cfg!(windows) && !found.to_string_lossy().contains("node_modules") && std::fs::read(found).map(|b| !b.starts_with(b"#!")).unwrap_or(false)) {
+        return None;
+    }
+    let plat = if cfg!(windows) {
+        "cli-win32-x64-msvc"
+    } else if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") { "cli-darwin-arm64" } else { "cli-darwin-x64" }
+    } else if cfg!(target_arch = "aarch64") {
+        "cli-linux-arm64-gnu"
+    } else {
+        "cli-linux-x64-gnu"
+    };
+    let exe = if cfg!(windows) { "agent-browser.exe" } else { "agent-browser" };
+    let real = std::fs::canonicalize(found).unwrap_or_else(|_| found.to_path_buf());
+    let real = PathBuf::from(real.to_string_lossy().trim_start_matches(r"\\?\").to_string());
+    let dir = real.parent()?;
+    // Global npm (shim next to node_modules), Unix global (bin/../lib),
+    // a project's node_modules/.bin, and a package's own bin folder.
+    let mut roots = vec![dir.join("node_modules"), dir.join("..").join("lib").join("node_modules")];
+    if let Some(up) = dir.parent() {
+        roots.push(up.to_path_buf());
+        roots.push(up.join("node_modules"));
+        if let Some(up2) = up.parent() {
+            roots.push(up2.to_path_buf());
+        }
+    }
+    for r in roots {
+        for c in [r.join("@agent-browser").join(plat).join("bin").join(exe), r.join("agent-browser").join("node_modules").join("@agent-browser").join(plat).join("bin").join(exe)] {
+            if c.is_file() {
+                return Some(c);
+            }
+        }
+    }
+    None
 }

@@ -81,9 +81,17 @@ pub fn looks_like_bot_check(text: &str) -> bool {
     BOT_CHECK_PHRASES.iter().any(|p| lower.contains(p))
 }
 
-/// Characters that are not whitespace.
+/// Characters a reader would see: not whitespace, and not the addresses of
+/// markdown images and links (an inline base64 image is not content).
 pub fn visible_chars(text: &str) -> usize {
-    text.chars().filter(|c| !c.is_whitespace()).count()
+    use std::sync::OnceLock;
+    static IMG: OnceLock<regex::Regex> = OnceLock::new();
+    static LINK: OnceLock<regex::Regex> = OnceLock::new();
+    let img = IMG.get_or_init(|| regex::Regex::new(r"!\[[^\]]*\]\((?:<[^>]*>|[^)]*)\)").expect("valid regex"));
+    let link = LINK.get_or_init(|| regex::Regex::new(r"\]\((?:<[^>]*>|[^)]*)\)").expect("valid regex"));
+    let no_img = img.replace_all(text, "");
+    let no_links = link.replace_all(&no_img, "]");
+    no_links.chars().filter(|c| !c.is_whitespace()).count()
 }
 
 /// Classify a fetched or rendered page.
