@@ -100,26 +100,62 @@ async fn mailtm_token(c: &reqwest::Client, base: &str, address: &str, password: 
     v.get("token").and_then(Value::as_str).map(str::to_string).ok_or_else(|| "the inbox service gave no token".into())
 }
 
+/// Sign-in tokens by address, reused for 10 minutes: polling for a code
+/// must not ask the service for a new token every few seconds.
+fn token_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, (String, u64)>> {
+    static C: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (String, u64)>>> = std::sync::OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+async fn cached_token(c: &reqwest::Client, base: &str, address: &str, password: &str, fresh: bool) -> Result<String, String> {
+    let key = format!("{base}|{address}");
+    if !fresh {
+        if let Some((t, at)) = token_cache().lock().ok().and_then(|m| m.get(&key).cloned()) {
+            if now().saturating_sub(at) < 600 {
+                return Ok(t);
+            }
+        }
+    }
+    let t = mailtm_token(c, base, address, password).await?;
+    if let Ok(mut m) = token_cache().lock() {
+        m.insert(key, (t.clone(), now()));
+    }
+    Ok(t)
+}
+
+/// GET a JSON document, waiting out a rate limit once.
+async fn get_json(c: &reqwest::Client, url: &str, token: &str) -> Result<Value, (u16, String)> {
+    for attempt in 0..2 {
+        let r = c.get(url).header("Accept", "application/json").bearer_auth(token).send().await.map_err(|e| (0, format!("the inbox service did not answer: {e}")))?;
+        let status = r.status().as_u16();
+        if status == 429 && attempt == 0 {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            continue;
+        }
+        if !r.status().is_success() {
+            return Err((status, format!("the inbox service answered HTTP {status}")));
+        }
+        return r.json().await.map_err(|e| (status, format!("the inbox service sent something unexpected: {e}")));
+    }
+    Err((429, "the inbox service is rate limiting; try again shortly".into()))
+}
+
 async fn mailtm_recent(base: &str, address: &str, password: &str, limit: usize) -> Result<Vec<Mail>, String> {
     let c = http()?;
-    let token = mailtm_token(&c, base, address, password).await?;
-    let list: Value = c
-        .get(format!("{base}/messages?page=1"))
-        .header("Accept", "application/json")
-        .bearer_auth(&token)
-        .send()
-        .await
-        .map_err(|e| format!("could not list the inbox: {e}"))?
-        .json()
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut token = cached_token(&c, base, address, password, false).await?;
+    let url = format!("{base}/messages?page=1");
+    let list = match get_json(&c, &url, &token).await {
+        Ok(v) => v,
+        Err((401, _)) => {
+            token = cached_token(&c, base, address, password, true).await?;
+            get_json(&c, &url, &token).await.map_err(|e| e.1)?
+        }
+        Err(e) => return Err(e.1),
+    };
     let mut out = Vec::new();
     for m in members(list).into_iter().take(limit) {
         let Some(id) = m.get("id").and_then(Value::as_str) else { continue };
-        let full: Value = match c.get(format!("{base}/messages/{id}")).header("Accept", "application/json").bearer_auth(&token).send().await {
-            Ok(r) => r.json().await.unwrap_or(Value::Null),
-            Err(_) => continue,
-        };
+        let Ok(full) = get_json(&c, &format!("{base}/messages/{id}"), &token).await else { continue };
         let html = match full.get("html") {
             Some(Value::Array(parts)) => Some(parts.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")),
             Some(Value::String(s)) => Some(s.clone()),
@@ -158,7 +194,17 @@ pub async fn delete_throwaway(mailbox: &Mailbox, address: &str) -> Result<(), St
 }
 
 fn tls_config() -> Arc<tokio_rustls::rustls::ClientConfig> {
-    let roots = tokio_rustls::rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    let mut roots = tokio_rustls::rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    // A self-hosted mail server signed by a private CA: trust that one CA
+    // too. Certificates are still checked; nothing turns checking off.
+    if let Some(path) = std::env::var_os("TIDEGATE_EXTRA_CA") {
+        use tokio_rustls::rustls::pki_types::{pem::PemObject, CertificateDer};
+        if let Ok(certs) = CertificateDer::pem_file_iter(&path) {
+            for c in certs.flatten() {
+                let _ = roots.add(c);
+            }
+        }
+    }
     let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
     let cfg = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -230,7 +276,7 @@ pub async fn recent(mailbox: &Mailbox, address: &str, limit: usize) -> Result<Ve
         Mailbox::Mailtm { base, password, .. } => mailtm_recent(base, address, password, limit).await?,
         Mailbox::Imap { host, port, username, password } => imap_recent(host, *port, username, password, limit).await?,
     };
-    mails.sort_by(|a, b| b.received.cmp(&a.received));
+    mails.sort_by_key(|m| std::cmp::Reverse(m.received));
     Ok(mails)
 }
 
@@ -241,15 +287,26 @@ where
     F: FnMut(&Mail) -> bool,
 {
     let deadline = std::time::Instant::now() + wait;
+    let mut last_err = None;
+    let mut any_ok = false;
     loop {
-        let mails = recent(mailbox, address, 10).await?;
-        if let Some(m) = mails.into_iter().find(|m| m.received + 5 >= since && !used.contains(&m.id) && pick(m)) {
-            return Ok(Some(m));
+        // A passing network error or rate limit does not end the wait.
+        match recent(mailbox, address, 10).await {
+            Ok(mails) => {
+                any_ok = true;
+                if let Some(m) = mails.into_iter().find(|m| m.received + 5 >= since && !used.contains(&m.id) && pick(m)) {
+                    return Ok(Some(m));
+                }
+            }
+            Err(e) => last_err = Some(e),
         }
         if std::time::Instant::now() >= deadline {
-            return Ok(None);
+            return match (any_ok, last_err) {
+                (false, Some(e)) => Err(e),
+                _ => Ok(None),
+            };
         }
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
     }
 }
 

@@ -70,6 +70,9 @@ enum Command {
         /// For add-imap: the sign-in name if it is not the address.
         #[arg(long)]
         username: Option<String>,
+        /// For add-imap: read the password from stdin instead of asking.
+        #[arg(long)]
+        password_stdin: bool,
     },
     /// Connect tidegate to your own browser through its extension.
     Extension {
@@ -187,6 +190,11 @@ async fn run(cli: Cli) -> ExitCode {
                 Ok(v) => println!("  ok       your browser: extension {} connected", v.get("version").and_then(|x| x.as_str()).unwrap_or("?")),
                 Err(_) => println!("  missing  your browser: run `tidegate extension setup --browser brave`"),
             }
+            match tidegate::identity::vault::Vault::open_existing() {
+                Ok(Some(v)) => println!("  ok       identities: {} (vault key {})", v.data.identities.len(), tidegate::identity::vault::key_protection()),
+                Ok(None) => println!("  -        identities: none yet (`tidegate identity new`)"),
+                Err(e) => println!("  problem  identities: {e}"),
+            }
             ExitCode::SUCCESS
         }
         Command::Log { action } => {
@@ -207,7 +215,7 @@ async fn run(cli: Cli) -> ExitCode {
                 }
             }
         }
-        Command::Identity { action, id, label, show, email, host, port, username } => identity_cmd(&action, id, label, show, email, host, port, username).await,
+        Command::Identity { action, id, label, show, email, host, port, username, password_stdin } => identity_cmd(&action, id, label, show, email, host, port, username, password_stdin).await,
         Command::Extension { action, browser } => {
             let Some(b) = tidegate::setup::Browser::parse(&browser) else {
                 eprintln!("--browser must be brave, edge, chrome or chromium");
@@ -271,7 +279,7 @@ async fn run(cli: Cli) -> ExitCode {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn identity_cmd(action: &str, id: Option<String>, label: Option<String>, show: bool, email: Option<String>, host: Option<String>, port: u16, username: Option<String>) -> ExitCode {
+async fn identity_cmd(action: &str, id: Option<String>, label: Option<String>, show: bool, email: Option<String>, host: Option<String>, port: u16, username: Option<String>, password_stdin: bool) -> ExitCode {
     use tidegate::identity::{self, mail, otp, vault};
     let fail = |e: String| {
         eprintln!("{e}");
@@ -328,7 +336,13 @@ async fn identity_cmd(action: &str, id: Option<String>, label: Option<String>, s
             let (Some(email), Some(host)) = (email, host) else {
                 return fail("usage: tidegate identity add-imap --email agent@gmail.com --host imap.gmail.com [--port 993] [--username name] [--label note]\nThe password (for Gmail: an app password) is asked for and never echoed.".into());
             };
-            let password = match rpassword::prompt_password("Mailbox password (app password for Gmail): ") {
+            let entered = if password_stdin {
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line).map(|_| line.trim_end_matches(['\r', '\n']).to_string())
+            } else {
+                rpassword::prompt_password("Mailbox password (app password for Gmail): ")
+            };
+            let password = match entered {
                 Ok(p) if !p.is_empty() => p,
                 _ => return fail("no password given".into()),
             };
