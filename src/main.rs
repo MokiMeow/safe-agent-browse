@@ -88,6 +88,24 @@ enum Command {
         #[arg(long)]
         password_stdin: bool,
     },
+    /// Personal Agent Protocol: `pap init --client-id URL`, `pap docs`,
+    /// `pap info <site>`, `pap ask <site> <text>`.
+    Pap {
+        action: String,
+        /// For info and ask: the company's site.
+        site: Option<String>,
+        /// For ask: the message.
+        text: Option<String>,
+        /// For init: the HTTPS URL where agent.json will be hosted.
+        #[arg(long)]
+        client_id: Option<String>,
+        /// For init: the name companies show when you sign in.
+        #[arg(long, default_value = "tidegate agent")]
+        name: String,
+        /// For init and docs: where to write agent.json and jwks.json.
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+    },
     /// Connect tidegate to your own browser through its extension.
     Extension {
         /// setup, status or remove.
@@ -189,6 +207,7 @@ async fn run(cli: Cli) -> ExitCode {
             }
         }
         Command::Install { yes, browser, no_agents } => install_cmd(yes, &browser, no_agents),
+        Command::Pap { action, site, text, client_id, name, out } => pap_cmd(policy, &action, site, text, client_id, &name, out).await,
         Command::Doctor => {
             let line = |name: &str, found: &Option<std::path::PathBuf>, need: &str| match found {
                 Some(p) => println!("  ok       {name}: {}", p.display()),
@@ -290,6 +309,102 @@ async fn run(cli: Cli) -> ExitCode {
                 },
             }
         }
+    }
+}
+
+async fn pap_cmd(policy: Policy, action: &str, site: Option<String>, text: Option<String>, client_id: Option<String>, name: &str, out: Option<std::path::PathBuf>) -> ExitCode {
+    use tidegate::pap::{self, company::Company, conversation, http::Guarded, session::Session};
+    let fail = |e: String| {
+        eprintln!("{e}");
+        ExitCode::FAILURE
+    };
+    let write_docs = |rec: &pap::ClientRecord, out: Option<std::path::PathBuf>| -> Result<std::path::PathBuf, String> {
+        let dir = out.unwrap_or_else(|| tidegate::bridge::data_dir().join("pap-public"));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let (agent, jwks) = pap::documents(rec)?;
+        std::fs::write(dir.join("agent.json"), serde_json::to_string_pretty(&agent).unwrap_or_default()).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("jwks.json"), serde_json::to_string_pretty(&jwks).unwrap_or_default()).map_err(|e| e.to_string())?;
+        Ok(dir)
+    };
+    match action {
+        "init" => {
+            let Some(cid) = client_id else { return fail("usage: tidegate pap init --client-id https://your-domain/tidegate/agent.json [--name \"My agent\"] [--out DIR]".into()) };
+            if let Ok((_, old)) = pap::load() {
+                eprintln!("note: replacing the client {} (its sign-ins are dropped)", old.client_id);
+            }
+            let rec = match pap::init(&cid, name) {
+                Ok(r) => r,
+                Err(e) => return fail(e),
+            };
+            match write_docs(&rec, out) {
+                Ok(dir) => {
+                    println!("Client made. The signing key stays in the vault.");
+                    println!("Host these two public files over HTTPS, exactly at these URLs, with no redirect:");
+                    println!("  {}  <-  {}", rec.client_id, dir.join("agent.json").display());
+                    println!("  {}  <-  {}", rec.jwks_uri, dir.join("jwks.json").display());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "docs" => match pap::load() {
+            Ok((_, rec)) => match write_docs(&rec, out) {
+                Ok(dir) => {
+                    println!("{}", dir.display());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            },
+            Err(e) => fail(e),
+        },
+        "info" | "ask" => {
+            let Some(site) = site else { return fail(format!("usage: tidegate pap {action} <site>")) };
+            let t = match Guarded::transport(policy) {
+                Ok(t) => t,
+                Err(e) => return fail(e),
+            };
+            let company = match Company::discover(&*t, &site).await {
+                Ok(c) => c,
+                Err(e) => return fail(e),
+            };
+            if action == "info" {
+                println!("{} ({}) speaks protocol {}", company.name, company.domain, company.version);
+                println!("  identifier:   {}", company.identifier);
+                println!("  conversation: {}", company.conversation.as_ref().map(|u| u.as_str()).unwrap_or("none"));
+                println!("  browser join: {}", company.browser_session.as_ref().map(|u| u.as_str()).unwrap_or("none"));
+                println!("  direct sign-in: {}", company.grant_supported("authorization_code"));
+                println!("  extensions:   {}", company.extension_names().join(", "));
+                return ExitCode::SUCCESS;
+            }
+            let Some(text) = text else { return fail("usage: tidegate pap ask <site> \"message\"".into()) };
+            let (client, _) = match pap::load() {
+                Ok(c) => c,
+                Err(e) => return fail(e),
+            };
+            let uid = match pap::user_id(&company.identifier) {
+                Ok(u) => u,
+                Err(e) => return fail(e),
+            };
+            let mut s = Session::new(company, &client, &uid, vec![]);
+            let conv = match conversation::start(&mut s, &t, &client, &text, true, None).await {
+                Ok(c) => c,
+                Err(e) => return fail(e.to_string()),
+            };
+            match conversation::read(&mut s, &t, &client, &conv, None, 20, 4, None).await {
+                Ok(r) => {
+                    for m in &r.messages {
+                        println!("{}", m.get("text").and_then(|x| x.as_str()).unwrap_or(""));
+                    }
+                    if !r.needs_sign_in.is_empty() {
+                        println!("(the company asks you to sign in for: {})", r.needs_sign_in.join(" "));
+                    }
+                    let _ = conversation::action(&mut s, &t, &client, &conv, "close", None).await;
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e.to_string()),
+            }
+        }
+        _ => fail("pap actions: init, docs, info, ask".into()),
     }
 }
 

@@ -1,8 +1,9 @@
 //! MCP server over stdio: the connection an AI agent talks to.
 //!
-//! Nine tools, kept small so they cost little of the model's context:
+//! Ten tools, kept small so they cost little of the model's context:
 //! `web_read` (the ladder), six browser-session tools (open, snapshot, act,
-//! wait, screenshot, close), `identity` (the agent's own email identities)
+//! wait, screenshot, close), `identity` (the agent's own email identities),
+//! `company` (a Company's own agent through the Personal Agent Protocol)
 //! and `tidegate_status`. Every page result says
 //! what happened in code-decided fields, and page text arrives between
 //! untrusted-content markers.
@@ -18,6 +19,8 @@ use url::Url;
 
 #[path = "mcp_identity.rs"]
 mod identity_tool;
+#[path = "mcp_pap.rs"]
+mod pap_tool;
 
 use crate::{
     boundary, bridge,
@@ -65,6 +68,8 @@ pub struct Server {
     /// Link paths that carry a token (verification links tidegate opened):
     /// replaced in every page result, so the model never sees them.
     redact: Mutex<Vec<String>>,
+    /// Personal Agent Protocol Sessions, cursors and access tokens.
+    pap: Mutex<pap_tool::PapState>,
 }
 
 fn text_result(v: &Value, is_error: bool) -> Value {
@@ -109,6 +114,7 @@ impl Server {
             log: Mutex::new(ActionLog::open()),
             vault_lock: Mutex::new(()),
             redact: Mutex::new(Vec::new()),
+            pap: Mutex::new(pap_tool::PapState::default()),
         })
     }
 
@@ -175,6 +181,7 @@ impl Server {
                 "inputSchema": { "type": "object", "properties": { "session": { "type": "string" } }, "required": ["session"] }
             },
             identity_tool::tool_schema(),
+            pap_tool::tool_schema(),
             {
                 "name": "tidegate_status",
                 "description": "Which engines and browser tidegate found, its network policy, and open sessions.",
@@ -193,6 +200,7 @@ impl Server {
             "browser_screenshot" => self.browser_screenshot(a).await,
             "browser_close" => self.browser_close(a).await,
             "identity" => self.identity(a).await,
+            "company" => self.company(a).await,
             "tidegate_status" => self.status().await,
             other => err("UNKNOWN_TOOL", format!("No tool '{other}'.")),
         }
@@ -832,13 +840,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nine_small_tools() {
+    async fn ten_small_tools() {
         let s = server();
         let r = handle(&s, &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).await.unwrap();
         let tools = r["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 10);
         let size = serde_json::to_string(tools).unwrap().len();
-        assert!(size < 11000, "tool list is {size} chars");
+        assert!(size < 13000, "tool list is {size} chars");
     }
 
     #[tokio::test]

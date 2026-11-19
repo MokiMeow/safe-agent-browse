@@ -393,7 +393,7 @@ impl Server {
 }
 
 /// Add fields to a tool result's JSON text.
-fn tag(result: &mut Value, extra: Value) {
+pub(super) fn tag(result: &mut Value, extra: Value) {
     let Some(text) = result.pointer("/content/0/text").and_then(Value::as_str) else { return };
     let Ok(mut v) = serde_json::from_str::<Value>(text) else { return };
     if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {

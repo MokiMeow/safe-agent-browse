@@ -78,8 +78,14 @@ impl Fetched {
 }
 
 /// Resolves names, then refuses any answer the policy does not allow.
-struct GuardedResolver {
+pub(crate) struct GuardedResolver {
     policy: Policy,
+}
+
+impl GuardedResolver {
+    pub(crate) fn new(policy: Policy) -> Self {
+        Self { policy }
+    }
 }
 
 impl Resolve for GuardedResolver {

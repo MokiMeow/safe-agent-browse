@@ -18,4 +18,5 @@ pub mod install;
 pub mod markdown;
 pub mod mcp;
 pub mod outcome;
+pub mod pap;
 pub mod router;

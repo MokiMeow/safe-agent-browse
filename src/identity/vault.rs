@@ -27,6 +27,10 @@ const AAD: &[u8] = b"tidegate-vault-v1";
 #[derive(Serialize, Deserialize, Default, Clone)]
 pub struct VaultData {
     pub identities: Vec<Identity>,
+    /// The agent's Personal Agent Protocol client: its signing key and,
+    /// per Company, the User ID and refresh token.
+    #[serde(default)]
+    pub pap: Option<crate::pap::ClientRecord>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
