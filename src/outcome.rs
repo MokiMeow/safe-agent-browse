@@ -69,6 +69,11 @@ const BOT_CHECK_PHRASES: &[&str] = &[
     "access denied",
     "request unsuccessful. incapsula",
     "captcha",
+    // Image challenges (DuckDuckGo and similar).
+    "made by a human",
+    "complete the following challenge",
+    "select all squares",
+    "select all images",
 ];
 
 /// True when a short page reads like a bot check or a refusal. Long pages

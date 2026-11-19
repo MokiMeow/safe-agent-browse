@@ -396,12 +396,24 @@ impl Server {
             }
         }
         let title = ab.run(name, &["get", "title"]).await.ok().and_then(|d| d.get("title").and_then(Value::as_str).map(str::to_string));
+        // The page's own text, for an honest status only (not returned): the
+        // interactive snapshot leaves out the text of a CAPTCHA or a block page.
+        let body_text = ab
+            .run(name, &["eval", "(document.body ? document.body.innerText : '').slice(0, 20000)"])
+            .await
+            .ok()
+            .and_then(|d| d.get("result").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_default();
         let args: Vec<&str> = if full { vec!["snapshot"] } else { vec!["snapshot", "-i"] };
         match ab.run(name, &args).await {
             Ok(d) => {
                 let snap = d.get("snapshot").and_then(Value::as_str).unwrap_or("");
                 let refs = d.get("refs").and_then(Value::as_object).map(|m| m.len()).unwrap_or(0);
-                let (status, reason) = classify(None, &format!("{}\n{}", title.clone().unwrap_or_default(), snap));
+                let (status, reason) = if body_text.trim().is_empty() && refs == 0 {
+                    (Status::Empty, "the page is blank: the site may serve nothing to automated browsers".to_string())
+                } else {
+                    classify(None, &format!("{}\n{}", title.clone().unwrap_or_default(), body_text))
+                };
                 let (shown, truncated) = cap(snap, max);
                 text_result(
                     &json!({
@@ -431,6 +443,7 @@ impl Server {
             Ok(ab) => ab,
             Err(e) => return e,
         };
+        let fresh = arg_str(a, "session").is_none();
         let (id, name) = match arg_str(a, "session") {
             Some(id) => match self.session_name(id).await {
                 Ok(n) => (id.to_string(), n),
@@ -449,7 +462,24 @@ impl Server {
         if let Err(e) = ab.run(&name, &["open", target.as_str()]).await {
             return text_result(&json!({ "session": id, "code": "OPEN_FAILED", "error": e.0 }), true);
         }
-        self.page_state(ab, &name, &id, false, max_chars(a)).await
+        let page = self.page_state(ab, &name, &id, false, max_chars(a)).await;
+        // A new session whose page came back walled or blank climbs once to
+        // a stealth session (headed, off screen), when stealth is allowed.
+        let status = page.pointer("/content/0/text").and_then(Value::as_str).and_then(|t| serde_json::from_str::<Value>(t).ok()).and_then(|v| v.get("status").and_then(Value::as_str).map(str::to_string));
+        let walled = matches!(status.as_deref(), Some("challenged" | "blocked" | "empty"));
+        if fresh && walled && self.config.stealth_allowed && !crate::engines::agent_browser::is_stealth_session(&name) {
+            ab.close(&name).await;
+            let stealth = format!("{name}-stealth");
+            self.sessions.lock().await.insert(id.clone(), Session::Agent(stealth.clone()));
+            if let Err(e) = ab.run(&stealth, &["open", target.as_str()]).await {
+                return text_result(&json!({ "session": id, "code": "OPEN_FAILED", "error": e.0 }), true);
+            }
+            let _ = ab.run(&stealth, &["wait", "1500"]).await;
+            let mut again = self.page_state(ab, &stealth, &id, false, max_chars(a)).await;
+            identity_tool::tag(&mut again, json!({ "escalated": "stealth", "firstTry": status }));
+            return again;
+        }
+        page
     }
 
     async fn browser_snapshot(&self, a: &Value) -> Value {
@@ -583,6 +613,8 @@ impl Server {
         if submit && matches!(action, "fill" | "type") {
             steps.push(vec!["press".into(), "Enter".into()]);
         }
+        let url_of = |d: Value| d.get("url").and_then(Value::as_str).map(str::to_string);
+        let before = if action == "click" { ab.run(&name, &["get", "url"]).await.ok().and_then(url_of) } else { None };
         for step in &steps {
             let argv: Vec<&str> = step.iter().map(String::as_str).collect();
             if let Err(e) = ab.run(&name, &argv).await {
@@ -596,6 +628,18 @@ impl Server {
         // a moment after the click or key press.
         let _ = ab.run(&name, &["wait", "400"]).await;
         let _ = ab.run(&name, &["wait", "--load", "load"]).await;
+        // Sites that navigate in the page (GitHub, other single-page apps)
+        // change the address a moment later: give a click up to 1.2 s more.
+        if let Some(b) = before {
+            for _ in 0..4 {
+                let now = ab.run(&name, &["get", "url"]).await.ok().and_then(url_of);
+                if now.as_deref() != Some(b.as_str()) {
+                    let _ = ab.run(&name, &["wait", "--load", "load"]).await;
+                    break;
+                }
+                let _ = ab.run(&name, &["wait", "300"]).await;
+            }
+        }
         self.page_state(ab, &name, id, false, DEFAULT_MAX_CHARS).await
     }
 

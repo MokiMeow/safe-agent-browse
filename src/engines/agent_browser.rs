@@ -34,6 +34,13 @@ impl std::fmt::Display for AbError {
     }
 }
 
+const STEALTH_ARGS: &[&str] = &["--window-position=-32000,-32000", "--window-size=1366,900", "--disable-blink-features=AutomationControlled"];
+
+/// Session names ending in `-stealth` run headed and off screen.
+pub fn is_stealth_session(name: &str) -> bool {
+    name.ends_with("-stealth")
+}
+
 pub fn quarantine_dir() -> PathBuf {
     std::env::temp_dir().join("tidegate-downloads")
 }
@@ -79,6 +86,11 @@ impl AgentBrowser {
             .kill_on_drop(true);
         if let Some(b) = &self.browser {
             cmd.env("AGENT_BROWSER_EXECUTABLE_PATH", b);
+        }
+        // A stealth session: a real (headed) browser window kept off screen,
+        // without the automation flag, as the read ladder's stealth rung.
+        if is_stealth_session(session) {
+            cmd.env("AGENT_BROWSER_HEADED", "1").env("AGENT_BROWSER_ARGS", STEALTH_ARGS.join("\n"));
         }
         let mut child = cmd.spawn().map_err(|e| AbError(format!("could not run agent-browser: {e}")))?;
         if let Some(input) = input {
