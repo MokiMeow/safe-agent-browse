@@ -53,7 +53,7 @@ pub fn tool_schema() -> Value {
 fn pap_err(e: PapError) -> Value {
     match e {
         PapError::NotDestination(_) => err("REFUSED", e.to_string()),
-        PapError::InvalidSession => err("SESSION_REFUSED", e.to_string()),
+        PapError::InvalidSession(_) => err("SESSION_REFUSED", e.to_string()),
         PapError::VersionUnsupported => err("VERSION_UNSUPPORTED", e.to_string()),
         PapError::Http(m) => err("COMPANY_ERROR", m),
     }

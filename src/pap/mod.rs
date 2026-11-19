@@ -33,6 +33,9 @@ pub struct ClientRecord {
     /// The root ES256 private key (vault only).
     pub root_key: String,
     pub root_kid: String,
+    /// The HTTPS callback page (`callback.html` next to agent.json).
+    #[serde(default)]
+    pub redirect_page: Option<String>,
     #[serde(default)]
     pub companies: BTreeMap<String, CompanyRecord>,
 }
@@ -68,6 +71,7 @@ pub fn init(client_id: &str, name: &str) -> Result<ClientRecord, String> {
         jwks_uri: jwks_uri.to_string(),
         root_key: root.secret_b64(),
         root_kid: root.thumbprint(),
+        redirect_page: Some(id.join("callback.html").map_err(|e| e.to_string())?.to_string()),
         companies: BTreeMap::new(),
     };
     let mut v = Vault::open()?;
@@ -88,7 +92,7 @@ pub fn documents(rec: &ClientRecord) -> Result<(Value, Value), String> {
         "client_name": rec.client_name,
         "jwks_uri": rec.jwks_uri,
         // RFC 8252 loopback redirect; the port is chosen at sign-in time.
-        "redirect_uris": ["http://127.0.0.1/callback"],
+        "redirect_uris": match &rec.redirect_page { Some(p) => json!([p]), None => json!(["http://127.0.0.1/callback"]) },
         "token_endpoint_auth_method": "private_key_jwt",
     });
     Ok((agent, json!({ "keys": [jwk] })))
@@ -98,7 +102,7 @@ pub fn load() -> Result<(Client, ClientRecord), String> {
     let v = Vault::open_existing()?.ok_or("no vault yet")?;
     let rec = v.data.pap.ok_or("the Personal Agent Protocol client is not set up: run `tidegate pap init --client-id https://your-domain/agent.json`")?;
     let root = EcKey::from_secret_b64(&rec.root_key)?;
-    Ok((Client { client_id: rec.client_id.clone(), root, root_kid: rec.root_kid.clone() }, rec))
+    Ok((Client { client_id: rec.client_id.clone(), root, root_kid: rec.root_kid.clone(), redirect_page: rec.redirect_page.clone() }, rec))
 }
 
 /// The User ID for a Company identifier: random, stored, created once.

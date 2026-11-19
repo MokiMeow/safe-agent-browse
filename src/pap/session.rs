@@ -18,6 +18,10 @@ pub struct Client {
     pub client_id: String,
     pub root: EcKey,
     pub root_kid: String,
+    /// An HTTPS redirect page on the client's domain that forwards the
+    /// sign-in result to the local listener (some Companies take only
+    /// HTTPS redirect URIs). None: a loopback redirect URI directly.
+    pub redirect_page: Option<String>,
 }
 
 #[derive(Debug)]
@@ -25,7 +29,7 @@ pub enum PapError {
     /// The request is not a Session destination; nothing was sent.
     NotDestination(String),
     /// The Company refused the Session itself; a new Session will not help.
-    InvalidSession,
+    InvalidSession(String),
     /// The Company does not take this protocol version.
     VersionUnsupported,
     Http(String),
@@ -35,7 +39,7 @@ impl std::fmt::Display for PapError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PapError::NotDestination(u) => write!(f, "refused to send the Session to {u}: not a destination listed in poppy.json"),
-            PapError::InvalidSession => f.write_str("the Company refused the Session (invalid_session): check the client is accepted and the clock is right"),
+            PapError::InvalidSession(d) => write!(f, "the Company refused the Session (invalid_session): {}", if d.is_empty() { "check the client is accepted and the clock is right" } else { d.as_str() }),
             PapError::VersionUnsupported => f.write_str("the Company no longer accepts this protocol version"),
             PapError::Http(e) => f.write_str(e),
         }
@@ -114,7 +118,10 @@ impl Session {
                 continue;
             }
             match (r.status, r.error_code().as_deref()) {
-                (400, Some("invalid_session")) => return Err(PapError::InvalidSession),
+                (400, Some("invalid_session")) => {
+                    let d = r.json().and_then(|v| v.get("error_description").and_then(|x| x.as_str()).map(|s| s.chars().take(300).collect())).unwrap_or_default();
+                    return Err(PapError::InvalidSession(d));
+                }
                 (400, Some("version_unsupported")) => return Err(PapError::VersionUnsupported),
                 (400, Some("session_ended")) if !renewed => {
                     self.renew(client);

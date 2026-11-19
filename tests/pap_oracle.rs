@@ -104,6 +104,7 @@ fn record(root: &EcKey, client_id: &str) -> ClientRecord {
         jwks_uri: "https://agent.test/jwks.json".into(),
         root_key: root.secret_b64(),
         root_kid: root.thumbprint(),
+        redirect_page: None,
         companies: Default::default(),
     }
 }
@@ -130,7 +131,7 @@ async fn client_against_spec_test_company() {
     let port: u16 = line.trim().parse().expect("port");
     let seen = Arc::new(Mutex::new(Vec::new()));
     let t: Arc<dyn Transport> = Arc::new(Oracle { port, http: reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap(), seen: seen.clone() });
-    let client = Client { client_id: rec.client_id.clone(), root: EcKey::from_secret_b64(&rec.root_key).unwrap(), root_kid: rec.root_kid.clone() };
+    let client = Client { client_id: rec.client_id.clone(), root: EcKey::from_secret_b64(&rec.root_key).unwrap(), root_kid: rec.root_kid.clone(), redirect_page: None };
 
     // Discovery and the Company identifier (spec 3, 3.2).
     let company = Company::discover(&*t, "shop.test").await.expect("discover");
@@ -184,15 +185,15 @@ async fn client_against_spec_test_company() {
     let e = signin::refresh(&company, &client, &t, "not-a-token").await.unwrap_err();
     assert!(e.contains("invalid_grant"), "{e}");
     // The wrong key is refused.
-    let other = Client { client_id: rec.client_id.clone(), root: EcKey::generate(), root_kid: rec.root_kid.clone() };
+    let other = Client { client_id: rec.client_id.clone(), root: EcKey::generate(), root_kid: rec.root_kid.clone(), redirect_page: None };
     let e = signin::refresh(&company, &other, &t, "x").await.unwrap_err();
     assert!(e.contains("invalid_client"), "{e}");
 
     // A Session from another client_id is refused as invalid_session.
-    let stranger = Client { client_id: "https://stranger.test/agent.json".into(), root: EcKey::from_secret_b64(&rec.root_key).unwrap(), root_kid: rec.root_kid.clone() };
+    let stranger = Client { client_id: "https://stranger.test/agent.json".into(), root: EcKey::from_secret_b64(&rec.root_key).unwrap(), root_kid: rec.root_kid.clone(), redirect_page: None };
     let mut s2 = Session::new(company.clone(), &stranger, "u_test2", vec![]);
     let e = conversation::start(&mut s2, &t, &stranger, "hi", false, None).await.unwrap_err();
-    assert!(matches!(e, PapError::InvalidSession), "{e}");
+    assert!(matches!(e, PapError::InvalidSession(_)), "{e}");
 
     // The Session header only ever went to destinations.
     for (url, had_session) in seen.lock().unwrap().iter() {

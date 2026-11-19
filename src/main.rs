@@ -337,6 +337,9 @@ async fn pap_cmd(policy: Policy, action: &str, site: Option<String>, text: Optio
         let (agent, jwks) = pap::documents(rec)?;
         std::fs::write(dir.join("agent.json"), serde_json::to_string_pretty(&agent).unwrap_or_default()).map_err(|e| e.to_string())?;
         std::fs::write(dir.join("jwks.json"), serde_json::to_string_pretty(&jwks).unwrap_or_default()).map_err(|e| e.to_string())?;
+        if rec.redirect_page.is_some() {
+            std::fs::write(dir.join("callback.html"), pap::signin::CALLBACK_PAGE).map_err(|e| e.to_string())?;
+        }
         Ok(dir)
     };
     match action {

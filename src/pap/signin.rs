@@ -72,8 +72,12 @@ pub async fn begin(company: &Company, client: &Client, scopes: &[String]) -> Res
     }
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|e| format!("could not open a local port: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
-    let state = random_id();
+    // With an HTTPS callback page, that page forwards to this port, which
+    // it reads from the end of `state`. Otherwise a loopback URI directly.
+    let (redirect_uri, state) = match &client.redirect_page {
+        Some(page) => (page.clone(), format!("{}.{port}", random_id())),
+        None => (format!("http://127.0.0.1:{port}/callback"), random_id()),
+    };
     let (verifier, challenge) = pkce();
     let requested = scopes.join(" ");
     let mut u = authz;
@@ -158,6 +162,28 @@ pub async fn revoke(company: &Company, client: &Client, t: &Arc<dyn Transport>, 
         Err(format!("revocation answered HTTP {}", r.status))
     }
 }
+
+/// The page hosted at the client's HTTPS redirect URI. It sends the sign-in
+/// result, unchanged, to the tidegate listener on the same computer; the
+/// port comes from the end of `state`. It loads nothing else and goes
+/// nowhere but 127.0.0.1.
+pub const CALLBACK_PAGE: &str = r#"<!doctype html>
+<meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
+<title>Finishing sign-in</title>
+<p id="m">Finishing sign-in...</p>
+<script>
+(function () {
+  var q = location.search, s = new URLSearchParams(q).get("state") || "";
+  var m = /\.(\d{4,5})$/.exec(s), port = m ? Number(m[1]) : 0;
+  if (port < 1024 || port > 65535) {
+    document.getElementById("m").textContent = "This page only finishes a sign-in started by tidegate on this computer.";
+    return;
+  }
+  location.replace("http://127.0.0.1:" + port + "/callback" + q);
+})();
+</script>
+"#;
 
 #[cfg(test)]
 mod tests {
