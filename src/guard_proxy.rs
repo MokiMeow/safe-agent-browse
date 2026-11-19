@@ -11,7 +11,7 @@
 use std::net::SocketAddr;
 
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
 };
 
@@ -179,6 +179,7 @@ async fn handle(sock: TcpStream, policy: Policy) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
 
     async fn send(proxy: SocketAddr, req: &str) -> String {
         let mut s = TcpStream::connect(proxy).await.unwrap();
